@@ -1,0 +1,3 @@
+[submodule "Diff-SRG/flow_matching"]
+	path = Diff-SRG/flow_matching
+	url = https://github.com/facebookresearch/flow_matching/tree/main
