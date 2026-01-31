@@ -18,6 +18,7 @@ output*/
 *.ckpt
 wget-log*
 Radar-Diffusion_project/diffusion_consistency_radar/checkpoint/
+results/
 google-research/
 *.txt
 *.pth

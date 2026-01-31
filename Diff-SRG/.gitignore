@@ -1,0 +1,7 @@
+data/
+checkpoints/
+*.pth
+*.npy
+*.mp4
+*.png
+*.hdf5
