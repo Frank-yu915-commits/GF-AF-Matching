@@ -1,0 +1,19 @@
+{
+  "fold_idx": 4,
+  "val_subject_id": 4,
+  "train_subjects": [
+    1,
+    2,
+    3,
+    5,
+    6,
+    7,
+    9
+  ],
+  "num_train_subjects": 7,
+  "best_val_loss": 4027.4649658203125,
+  "best_iter": 400,
+  "total_iterations": 6000,
+  "training_time_seconds": 61.00231671333313,
+  "final_train_loss": 0.18782588839530945
+}

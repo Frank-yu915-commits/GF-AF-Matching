@@ -1,0 +1,56 @@
+{
+  "mean_best_val_loss": 4785.9635008524065,
+  "std_best_val_loss": 2030.8508802750966,
+  "total_training_time_seconds": 519.3357741832733,
+  "num_folds": 8,
+  "fold_metrics": [
+    {
+      "fold": 1,
+      "best_val_loss": 6576.638344282127,
+      "best_iter": 400,
+      "time": 67.44350337982178
+    },
+    {
+      "fold": 2,
+      "best_val_loss": 2160.596119600184,
+      "best_iter": 400,
+      "time": 64.20703315734863
+    },
+    {
+      "fold": 3,
+      "best_val_loss": 3636.277986564008,
+      "best_iter": 400,
+      "time": 65.45486402511597
+    },
+    {
+      "fold": 4,
+      "best_val_loss": 4027.4649658203125,
+      "best_iter": 400,
+      "time": 61.00231671333313
+    },
+    {
+      "fold": 5,
+      "best_val_loss": 5940.402098376341,
+      "best_iter": 200,
+      "time": 67.48345923423767
+    },
+    {
+      "fold": 6,
+      "best_val_loss": 8523.8251953125,
+      "best_iter": 400,
+      "time": 61.437551498413086
+    },
+    {
+      "fold": 7,
+      "best_val_loss": 5012.083236039616,
+      "best_iter": 400,
+      "time": 67.40450501441956
+    },
+    {
+      "fold": 9,
+      "best_val_loss": 2410.4200608241645,
+      "best_iter": 400,
+      "time": 64.9025411605835
+    }
+  ]
+}

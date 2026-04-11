@@ -1,6 +1,7 @@
 import argparse
 import os
 import glob
+import re
 import numpy as np
 import torch as th
 from torch.utils.data import Dataset, DataLoader
@@ -18,6 +19,101 @@ from cm.random_util import get_generator
 from cm.karras_diffusion import karras_sample
 
 DEVICE = "cuda" if th.cuda.is_available() else "cpu"
+
+
+def _normalize_subject_name(name):
+    s = str(name).strip().lower().replace("_", "")
+    if s.startswith("subject"):
+        s = s[len("subject"):]
+    return s
+
+
+def infer_holdout_subject_from_model_path(model_path):
+    """
+    从 checkpoint 路径解析被排除的 subject。
+    例如: fold_2_exclude_subject7 -> subject7
+    """
+    model_path = str(model_path)
+    match = re.search(r"exclude_(subject\d+|\d+)", model_path, flags=re.IGNORECASE)
+    if not match:
+        return None
+    token = match.group(1)
+    if token.lower().startswith("subject"):
+        return token.lower()
+    return f"subject{token}"
+
+
+def infer_holdout_subject_from_dataset_dir(dataset_dir):
+    """
+    从 dataset_dir 推断 holdout subject。
+    例如: .../subject1 -> subject1
+    """
+    if not dataset_dir:
+        return None
+    base = os.path.basename(os.path.normpath(str(dataset_dir)))
+    m = re.match(r"(subject\d+|\d+)$", base, flags=re.IGNORECASE)
+    if not m:
+        return None
+    token = m.group(1)
+    if token.lower().startswith("subject"):
+        return token.lower()
+    return f"subject{token}"
+
+
+def compute_fold_stats_from_dataset(data_root, holdout_subject=None):
+    """
+    统计一个 LoSO fold 训练集的全局 min/max。
+    训练集 = data_root 下所有 subject，排除 holdout_subject。
+    """
+    if not data_root or not os.path.isdir(data_root):
+        raise ValueError(f"Invalid train_data_root: {data_root}")
+
+    holdout_norm = _normalize_subject_name(holdout_subject) if holdout_subject else None
+    subject_dirs = [
+        d for d in sorted(os.listdir(data_root))
+        if os.path.isdir(os.path.join(data_root, d))
+    ]
+
+    synth_min, synth_max = float("inf"), -float("inf")
+    real_min, real_max = float("inf"), -float("inf")
+    synth_files_count, real_files_count = 0, 0
+
+    for subj in subject_dirs:
+        if holdout_norm and _normalize_subject_name(subj) == holdout_norm:
+            continue
+
+        subj_dir = os.path.join(data_root, subj)
+        synth_dir = os.path.join(subj_dir, "synth")
+        real_dir = os.path.join(subj_dir, "real")
+
+        if os.path.isdir(synth_dir):
+            for npy_path in glob.glob(os.path.join(synth_dir, "*_synth.npy")):
+                arr = np.load(npy_path)
+                synth_min = min(synth_min, float(np.min(arr)))
+                synth_max = max(synth_max, float(np.max(arr)))
+                synth_files_count += 1
+
+        if os.path.isdir(real_dir):
+            for npy_path in glob.glob(os.path.join(real_dir, "*_real.npy")):
+                arr = np.load(npy_path)
+                real_min = min(real_min, float(np.min(arr)))
+                real_max = max(real_max, float(np.max(arr)))
+                real_files_count += 1
+
+    if synth_files_count == 0 or real_files_count == 0:
+        raise RuntimeError(
+            f"No valid training npy files found under {data_root} "
+            f"(synth_files={synth_files_count}, real_files={real_files_count})"
+        )
+
+    return {
+        "train_synth_min": synth_min,
+        "train_synth_max": synth_max,
+        "global_min_val": real_min,
+        "global_max_val": real_max,
+        "synth_files_count": synth_files_count,
+        "real_files_count": real_files_count,
+    }
 
 # ==========================================
 # 1. 扫描器：匹配 Synth 和 Real 文件（使用 os.walk 遍历所有子目录）
@@ -120,15 +216,42 @@ def main():
     args.in_ch = 2   
     args.out_ch = 1  
     
-    # -----------------------------------------------------------
-    # 🎯 训练集真实统计值 (Ground Truth Stats)
-    # -----------------------------------------------------------
-    TRAIN_SYNTH_MIN = 0.0
-    TRAIN_SYNTH_MAX = 0.8428
+    # 默认使用手动统计值；若启用 auto_stats_from_fold 则自动覆盖。
+    TRAIN_SYNTH_MIN = args.train_synth_min
+    TRAIN_SYNTH_MAX = args.train_synth_max
+    GLOBAL_MIN_VAL = args.global_min_val
+    GLOBAL_MAX_VAL = args.global_max_val
 
-    GLOBAL_MIN_VAL = 65.84
-    GLOBAL_MAX_VAL = 200.24
-    # -----------------------------------------------------------
+    if args.auto_stats_from_fold:
+        holdout_subject = args.holdout_subject
+        if not holdout_subject:
+            holdout_subject = infer_holdout_subject_from_model_path(args.model_path)
+        if not holdout_subject:
+            holdout_subject = infer_holdout_subject_from_dataset_dir(args.dataset_dir)
+
+        if not holdout_subject:
+            print(
+                "[Stats][Warning] Cannot infer holdout subject from model_path/dataset_dir. "
+                "Fold stats will include all subjects. You can set --holdout_subject subjectX explicitly."
+            )
+
+        stats = compute_fold_stats_from_dataset(args.train_dataset_root, holdout_subject)
+        TRAIN_SYNTH_MIN = stats["train_synth_min"]
+        TRAIN_SYNTH_MAX = stats["train_synth_max"]
+        GLOBAL_MIN_VAL = stats["global_min_val"]
+        GLOBAL_MAX_VAL = stats["global_max_val"]
+
+        print(
+            f"[Stats] Auto fold stats loaded | holdout={holdout_subject} | "
+            f"synth=[{TRAIN_SYNTH_MIN:.4f}, {TRAIN_SYNTH_MAX:.4f}] "
+            f"real=[{GLOBAL_MIN_VAL:.4f}, {GLOBAL_MAX_VAL:.4f}] "
+            f"files(synth/real)={stats['synth_files_count']}/{stats['real_files_count']}"
+        )
+    else:
+        print(
+            f"[Stats] Manual stats | synth=[{TRAIN_SYNTH_MIN:.4f}, {TRAIN_SYNTH_MAX:.4f}] "
+            f"real=[{GLOBAL_MIN_VAL:.4f}, {GLOBAL_MAX_VAL:.4f}]"
+        )
 
     dist_util.setup_dist()
     logger.configure(dir=args.output_dir)
@@ -193,7 +316,7 @@ def main():
             return model(th.cat([y, x], dim=1), t, **kwargs)
         
         # -------------------------------------------------------
-        # ⚡️ 采样过程 (Sampling)
+        # 采样过程 (Sampling)
         # -------------------------------------------------------
         sample = karras_sample(
             diffusion=diffusion,
@@ -270,9 +393,16 @@ def create_argparser():
         seed=42,
         
         # === 路径配置 ===
-        model_path="/home/tianyi/phd/Diff-SRG/Radar-Diffusion/diffusion_consistency_radar/train_results/rtpose_diffusion_loso/fold_2_exclude_subject7/ema_0.9999_005000.pt", 
-        dataset_dir="/home/tianyi/phd/Diff-SRG/Diffusion_Model/Processed_32x32_RollingWindow_RTPOSE1/subject8", 
-        output_dir="./INFERENCE_VAL1_DIFFUSION",
+        model_path="/home/tianyi/phd/Diff-SRG/Radar-Diffusion/diffusion_consistency_radar/train_results/Train_LOSO_Radar_Diffusion_CORRECT_DIMENSION/fold_7/ema_0.9999_005000.pt", 
+        dataset_dir="/home/tianyi/phd/Diff-SRG/Diffusion_Model/Processed_32x32_RollingWindow_RTPOSE_CORRECT_DIMENSION/subject10", 
+        train_dataset_root="/home/tianyi/phd/Diff-SRG/Diffusion_Model/Processed_32x32_RollingWindow_RTPOSE_CORRECT_DIMENSION",
+        auto_stats_from_fold=True,
+        holdout_subject="",
+        train_synth_min=0.0,
+        train_synth_max=0.8428,
+        global_min_val=65.84,
+        global_max_val=200.24,
+        output_dir="./INFERENCE_VAL9_DIFFUSION_CORRECT_DIMENSION",
         
         # === 模型参数 (与训练时保持一致) ===
         image_size=32,
