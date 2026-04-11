@@ -1,45 +1,127 @@
 import numpy as np
 import os
 import sys
+import re
+
+# Prefer GPU 0 by default (unless user explicitly sets CUDA_VISIBLE_DEVICES).
+if "CUDA_VISIBLE_DEVICES" not in os.environ:
+    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+
 import tensorflow as tf
 from tensorflow.keras.models import load_model
 from tensorflow.keras.optimizers import Adam
 from helper import root_mean_squared_error 
 
+
+
 # --- 1. 参数配置 ---
+
 BASE_DIR = "/ExtraLargeDrive/tianyi/RT-Pose"
 MODEL_INIT_PATH = "models_2/autoencoder_weights.hdf5"
-SUBJECTS = ['subject1', 'subject2', 'subject3', 'subject4', 'subject5', 'subject6', 'subject7']
-TARGET_LEN = 72
+SUBJECTS = ['subject1', 'subject2', 'subject3', 'subject4', 'subject5', 'subject7', 'subject9']
+INPUT_FEATURES = 32
+GT_FEATURES = 64
+GT_TIME = 298
+TRAIN_FEATURES = 32
+TRAIN_TIME = 72
 
-def split_to_segments_final(data, target_len=TARGET_LEN):
-    """
-    自动识别 32 所在的特征轴，并切分为 72 长度的小段
-    """
-    data = np.squeeze(data)
-    if data.ndim != 2: return []
-    
-    # 自动识别特征轴 (32)
-    if data.shape[0] == 32:
-        pass 
-    elif data.shape[1] == 32:
-        data = data.T 
+
+def init_tf_device():
+    gpus = tf.config.list_physical_devices("GPU")
+    if gpus:
+        for gpu in gpus:
+            try:
+                tf.config.experimental.set_memory_growth(gpu, True)
+            except Exception as e:
+                print(f"[Warning] GPU memory_growth setting failed: {e}")
+        print(f"[Device] Using GPU: {[g.name for g in gpus]}")
     else:
-        return []
+        print("[Device] No available GPU detected, using CPU")
 
-    segments = []
-    curr_time_len = data.shape[1]
-    
-    # 切分逻辑
-    for i in range(0, curr_time_len - target_len + 1, target_len):
-        chunk = data[:, i : i + target_len]
-        segments.append(chunk)
-    return segments
+def orient_to_feature_axis(data, accepted_feature_sizes):
+    data = np.squeeze(data)
+    if data.ndim != 2:
+        return None
+
+    if data.shape[0] in accepted_feature_sizes:
+        return data
+    if data.shape[1] in accepted_feature_sizes:
+        return data.T
+    return None
+
+
+def resize_2d(data, out_h, out_w):
+    tensor = tf.convert_to_tensor(data[np.newaxis, ..., np.newaxis], dtype=tf.float32)
+    resized = tf.image.resize(tensor, size=(out_h, out_w), method="bilinear")
+    return resized.numpy()[0, :, :, 0].astype("float32")
+
+
+def resize_batch_4d(batch, out_h, out_w):
+    # batch: (N, H, W, C)
+    tensor = tf.convert_to_tensor(batch, dtype=tf.float32)
+    resized = tf.image.resize(tensor, size=(out_h, out_w), method="bilinear")
+    return resized.numpy().astype("float32")
+
+
+def align_pair_to_gt_shape(synth_raw, gt_raw):
+    synth_2d = orient_to_feature_axis(synth_raw, accepted_feature_sizes={INPUT_FEATURES, GT_FEATURES})
+    gt_2d = orient_to_feature_axis(gt_raw, accepted_feature_sizes={GT_FEATURES})
+
+    if synth_2d is None or gt_2d is None:
+        return None, None
+
+    synth_fixed = resize_2d(synth_2d, GT_FEATURES, GT_TIME)
+    gt_fixed = resize_2d(gt_2d, GT_FEATURES, GT_TIME)
+    return synth_fixed, gt_fixed
+
+
+def extract_seq_id(text):
+    if text is None:
+        return None
+
+    patterns = [
+        r"(\d+)_seq_output",
+        r"seq[_-]?(\d+)",
+        r"(?:^|_|-)(\d+)(?:_|-|\.|$)",
+    ]
+
+    for p in patterns:
+        m = re.search(p, text, flags=re.IGNORECASE)
+        if m:
+            return str(int(m.group(1)))
+    return None
+
+
+def build_gt_index(subject_root):
+    index = {}
+    for root, _, files in os.walk(subject_root):
+        for f in files:
+            if not f.lower().endswith(".npy"):
+                continue
+
+            # 严格模式: 仅接受 "编号.npy" 作为 GT，例如 177.npy
+            m = re.fullmatch(r"(\d+)\.npy", f, flags=re.IGNORECASE)
+            if not m:
+                continue
+
+            seq_id = str(int(m.group(1)))
+
+            full_path = os.path.join(root, f)
+            index.setdefault(seq_id, []).append(full_path)
+    return index
+
+
+def pick_gt_candidate(candidates, seq_id):
+    if not candidates:
+        return None
+
+    expected_name = f"{seq_id}.npy"
+
+    lower_map = {os.path.basename(p).lower(): p for p in candidates}
+    return lower_map.get(expected_name.lower())
 
 def get_data_from_subject(sub_id):
-    """
-    仅加载指定 subject 的数据，逻辑更清晰
-    """
+
     s_list, g_list = [], []
     sub_path = os.path.join(BASE_DIR, sub_id)
     
@@ -49,26 +131,29 @@ def get_data_from_subject(sub_id):
 
     print(f"  [调试] 扫描 {sub_id}...")
     
+    gt_index = build_gt_index(sub_path)
+
     # 递归搜索所有子目录
     for root, dirs, files in os.walk(sub_path):
-        # 在当前目录查找配对的 synth 和 gt 文件
+        # 仅扫描 synth 文件，GT 通过 sequence 编号到全 subject 索引里查
         synth_files = [f for f in files if 'synth' in f.lower() and f.endswith('.npy')]
-        gt_files = [f for f in files if ('gt' in f.lower() or 'reconstructed' in f.lower()) and f.endswith('.npy')]
-        
-        if not synth_files or not gt_files:
+
+        if not synth_files:
             continue
         
         # 尝试配对
         for s_file in synth_files:
             s_path = os.path.join(root, s_file)
-            
-            # 寻找匹配的 GT 文件
-            g_path = None
-            for g_file in gt_files:
-                g_path = os.path.join(root, g_file)
-                break  # 使用第一个找到的 GT 文件
+
+            seq_id = extract_seq_id(s_path) or extract_seq_id(s_file)
+            if seq_id is None:
+                print(f"    ✗ 无法从 synth 文件提取 sequence 编号: {s_file}")
+                continue
+
+            g_path = pick_gt_candidate(gt_index.get(seq_id, []), seq_id)
             
             if not g_path:
+                print(f"    ✗ 未找到 sequence={seq_id} 对应的 GT 文件")
                 continue
             
             try:
@@ -77,26 +162,24 @@ def get_data_from_subject(sub_id):
                 
                 print(f"    找到配对: {os.path.basename(s_path)} <-> {os.path.basename(g_path)}")
                 print(f"    形状: synth={s_raw.shape}, gt={g_raw.shape}")
-                
-                s_chunks = split_to_segments_final(s_raw)
-                g_chunks = split_to_segments_final(g_raw)
-                
-                if len(s_chunks) > 0 and len(s_chunks) == len(g_chunks):
+
+                s_fixed, g_fixed = align_pair_to_gt_shape(s_raw, g_raw)
+                if s_fixed is not None and g_fixed is not None:
                     norm = lambda d: (d - np.min(d)) / (np.max(d) - np.min(d) + 1e-8)
-                    for sc, gc in zip(s_chunks, g_chunks):
-                        s_list.append(np.expand_dims(norm(sc), axis=-1))
-                        g_list.append(np.expand_dims(norm(gc), axis=-1))
-                    print(f"    ✓ 成功加载 {len(s_chunks)} 个片段")
+                    s_list.append(np.expand_dims(norm(s_fixed), axis=-1))
+                    g_list.append(np.expand_dims(norm(g_fixed), axis=-1))
+                    print(f"    ✓ 对齐后形状: synth={s_fixed.shape}, gt={g_fixed.shape}")
                 else:
-                    print(f"    ✗ 片段数量不匹配: synth={len(s_chunks)}, gt={len(g_chunks)}")
+                    print("    ✗ 无法识别特征轴，跳过该样本")
             except Exception as e:
                 print(f"    ✗ 加载失败: {e}")
                 continue
                 
     return s_list, g_list
 
-# --- 2. LOSO 主循环 ---
-# 先预加载所有受试者的数据到内存字典，避免在循环中重复扫描磁盘
+
+init_tf_device()
+
 print("正在预加载所有受试者数据...")
 data_cache = {}
 for sub in SUBJECTS:
@@ -107,9 +190,9 @@ for sub in SUBJECTS:
 for test_sub in SUBJECTS:
     print(f"\n{'='*50}\n>>> LOSO 轮次: 测试集 = {test_sub}")
     train_s, train_g = [], []
-    test_s, test_g = data_cache[test_sub] # 直接从缓存取
+    test_s, test_g = data_cache[test_sub] 
     
-    # 合并除了当前测试受试者之外的所有数据
+
     for sub in SUBJECTS:
         if sub != test_sub:
             s_data, g_data = data_cache[sub]
@@ -122,6 +205,16 @@ for test_sub in SUBJECTS:
 
     X_train = np.stack(train_s, axis=0); Y_train = np.stack(train_g, axis=0)
     val_data = (np.stack(test_s, axis=0), np.stack(test_g, axis=0)) if test_s else None
+
+    # Downsample to model input size
+    X_train = resize_batch_4d(X_train, TRAIN_FEATURES, TRAIN_TIME)
+    Y_train = resize_batch_4d(Y_train, TRAIN_FEATURES, TRAIN_TIME)
+    if val_data is not None:
+        val_x, val_y = val_data
+        val_data = (
+            resize_batch_4d(val_x, TRAIN_FEATURES, TRAIN_TIME),
+            resize_batch_4d(val_y, TRAIN_FEATURES, TRAIN_TIME),
+        )
     
     print(f"训练集大小: {X_train.shape}, 验证集大小: {len(test_s) if test_s else 0}")
 
@@ -130,7 +223,12 @@ for test_sub in SUBJECTS:
     autoencoder = load_model(MODEL_INIT_PATH, custom_objects={'root_mean_squared_error': root_mean_squared_error})
     autoencoder.compile(optimizer=Adam(0.001), loss=root_mean_squared_error, metrics=['mae'])
     
+    init_tf_device()
+    device = "GPU" if tf.config.list_physical_devices("GPU") else "CPU"
+    print("We use device:", device)
+
+
     autoencoder.fit(X_train, Y_train, validation_data=val_data, batch_size=16, epochs=5000, shuffle=True)
     
-    os.makedirs("save_weights", exist_ok=True)
-    autoencoder.save(f"save_weights/autoencoder_LOSO_{test_sub}.hdf5")
+    os.makedirs("save_weights_CORRECTED_DIMENSION", exist_ok=True)
+    autoencoder.save(f"save_weights_CORRECTED_DIMENSION/autoencoder_LOSO_{test_sub}_9subs_CORRECTED_DIMENSION.hdf5")

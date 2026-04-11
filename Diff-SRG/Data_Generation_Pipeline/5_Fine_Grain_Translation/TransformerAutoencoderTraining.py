@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 import matplotlib.pyplot as plt
 import os
@@ -22,21 +23,31 @@ class PositionalEncoding(nn.Module):
         return x + self.pe[:, :x.size(1)]
 
 class TransformerAutoencoder(nn.Module):
-    def __init__(self, input_dim=250, d_model=256, nhead=8, num_layers=6, dim_feedforward=512):
+    def __init__(self, input_dim=32, output_dim=64, output_seq_len=298, d_model=256, nhead=8, num_layers=6, dim_feedforward=512):
         super().__init__()
+        self.output_seq_len = output_seq_len
         self.embedding = nn.Linear(input_dim, d_model)
         self.pos_encoder = PositionalEncoding(d_model)
         encoder_layer = nn.TransformerEncoderLayer(d_model, nhead, dim_feedforward, batch_first=True)
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers)
         decoder_layer = nn.TransformerDecoderLayer(d_model, nhead, dim_feedforward, batch_first=True)
         self.decoder = nn.TransformerDecoder(decoder_layer, num_layers)
-        self.output_layer = nn.Linear(d_model, input_dim)
+        self.output_layer = nn.Linear(d_model, output_dim)
 
     def forward(self, src):
         src_emb = self.embedding(src)
         src_emb = self.pos_encoder(src_emb)
         memory = self.encoder(src_emb)
-        output = self.decoder(src_emb, memory)
+
+        # Upsample the sequence from input_seq_len (32 freq) to output_seq_len (64 freq)
+        tgt = F.interpolate(
+            memory.transpose(1, 2),
+            size=self.output_seq_len,
+            mode='linear',
+            align_corners=False
+        ).transpose(1, 2)
+        tgt = self.pos_encoder(tgt)
+        output = self.decoder(tgt, memory)
         return self.output_layer(output)
 
 class RadarDataset(Dataset):
@@ -56,23 +67,42 @@ class RadarDataset(Dataset):
 
 
 ROOT_DIR = "/ExtraLargeDrive/tianyi/RT-Pose/"
-TARGET_SEQ_LEN = 32  # 强制对齐的序列长度
-TARGET_FEATURES = 250  # 目标特征维度
+INPUT_SEQ_LEN = 32
+INPUT_FEATURES = 250
+GT_SEQ_LEN = 64
+GT_FEATURES = 298
+DRY_RUN = os.getenv('DRY_RUN', '0') == '1'
+
+
+def resample_time_axis(batch_data, target_time):
+    """Resample (batch, freq, time) to target time length with linear interpolation."""
+    if batch_data.shape[2] == target_time:
+        return batch_data
+
+    bsz, freq_bins, cur_t = batch_data.shape
+    x_old = np.linspace(0.0, 1.0, cur_t, dtype=np.float32)
+    x_new = np.linspace(0.0, 1.0, target_time, dtype=np.float32)
+    out = np.empty((bsz, freq_bins, target_time), dtype=batch_data.dtype)
+
+    for b in range(bsz):
+        for f in range(freq_bins):
+            out[b, f] = np.interp(x_new, x_old, batch_data[b, f])
+    return out
 
 
 
-def load_data_for_subjects(subject_ids, root_dir, target_features):
+def load_data_for_subjects(subject_ids, root_dir, input_seq_len, input_features, gt_seq_len, gt_features):
     all_gt_list = []
     all_synth_list = []
     
     print(f"\n>>> Loading data for subjects: {subject_ids}")
 
     for subj_id in subject_ids:
-        # --- 1. 更加灵活的 Subject 文件夹查找 ---
+        # --- 1. Flexible subject folder lookup ---
         subj_name = f"subject{subj_id}"
         subj_dir = os.path.join(root_dir, subj_name)
         
-        # 兼容 subject1 和 subject01
+        # Fallback to zero-padded naming
         if not os.path.exists(subj_dir):
             subj_name_pad = f"subject{int(subj_id):02d}"
             subj_dir_pad = os.path.join(root_dir, subj_name_pad)
@@ -90,18 +120,15 @@ def load_data_for_subjects(subject_ids, root_dir, target_features):
         for seq_folder_name in sequence_dirs:
             seq_path = os.path.join(subj_dir, seq_folder_name)
             
-            # --- 2. 智能解析 Sequence ID ---
-            # 你的文件夹可能是 "18_seq_output" 或 "18_output" 或 "18"
-            # 我们统一取第一个部分作为 ID
             seq_id_pure = seq_folder_name.split('_')[0]
             
-            # --- 3. 寻找 GT 文件 (兼容多种情况) ---
+            # --- 3. Look for GT file ---
             gt_candidates = [
-                f"gt_seq_{seq_id_pure}_raw.npy",       # 标准情况: gt_seq_18_raw.npy
-                f"gt_seq_{seq_folder_name}_raw.npy",   # 复杂情况: gt_seq_18_seq_output_raw.npy
+                f"{seq_id_pure}.npy",       
             ]
             
             gt_path = None
+
             for fname in gt_candidates:
                 full_p = os.path.join(subj_dir, fname)
                 if os.path.exists(full_p):
@@ -109,29 +136,23 @@ def load_data_for_subjects(subject_ids, root_dir, target_features):
                     break
             
             if gt_path is None:
-                # 很多时候 _output 文件夹只是副产物，没有对应的 GT，跳过它是正常的
-                # print(f"    [Skip] GT missing for {seq_folder_name}")
                 continue
 
-            # --- 4. 寻找 Synth 文件 (关键修复：递归查找 human_0) ---
+            # --- 4. Look for Synth file ---
             import glob
-            # 策略 A: 直接在当前文件夹找
             search_pattern_1 = os.path.join(seq_path, "*_FullHeatmap.npy")
-            # 策略 B: 在 human_0 子文件夹找 (针对 Subject 1-3)
             search_pattern_2 = os.path.join(seq_path, "human_0", "*_FullHeatmap.npy")
             
             synth_files = glob.glob(search_pattern_1)
             if not synth_files:
-                synth_files = glob.glob(search_pattern_2) # 尝试进 human_0 找
+                synth_files = glob.glob(search_pattern_2)
             
             if not synth_files:
-                # 如果还是找不到，说明这个文件夹可能不是数据文件夹 (比如是空的 18_output)
                 continue
 
-            # 找到了！
             synth_file_path = synth_files[0]
 
-            # --- 5. 加载数据 ---
+            # --- 5. Load data ---
             try:
                 gt_data = np.load(gt_path)
                 synth_data = np.load(synth_file_path)
@@ -139,48 +160,57 @@ def load_data_for_subjects(subject_ids, root_dir, target_features):
                 print(f"    [Error] File corrupted: {e}")
                 continue
 
-            # --- 6. 数据对齐与标准化 (保持原有逻辑) ---
-            # 处理 GT 维度
+            # --- 6. Data alignment and normalization ---
+            # Handle GT dimension
             if gt_data.ndim == 4 and gt_data.shape[-1] == 2:
                 gt_data = np.sqrt(gt_data[..., 0]**2 + gt_data[..., 1]**2)
             elif gt_data.ndim == 4 and gt_data.shape[-1] == 1:
                 gt_data = gt_data.squeeze(-1)
+            # Ensure GT uses (batch, freq, time) with freq=64
             if gt_data.ndim == 2:
-                gt_data = np.expand_dims(gt_data, axis=1)
-
-            if gt_data.ndim != 3:
+                if gt_data.shape[0] == gt_seq_len:
+                    gt_data = np.expand_dims(gt_data, axis=0)
+                elif gt_data.shape[1] == gt_seq_len:
+                    gt_data = np.expand_dims(gt_data.T, axis=0)
+                else:
+                    continue
+            elif gt_data.ndim == 3:
+                if gt_data.shape[1] == gt_seq_len:
+                    pass
+                elif gt_data.shape[2] == gt_seq_len:
+                    gt_data = np.transpose(gt_data, (0, 2, 1))
+                else:
+                    continue
+            else:
                 continue
 
-            # 时间对齐
-            min_len = min(synth_data.shape[0], gt_data.shape[0])
-            synth_data = synth_data[:min_len]
-            gt_data = gt_data[:min_len]
-
-            # 序列长度对齐 (32)
-            TARGET_SEQ_LEN = 32
-            if gt_data.shape[1] > TARGET_SEQ_LEN:
-                gt_data = gt_data[:, :TARGET_SEQ_LEN, :]
-            else:
-                pad = TARGET_SEQ_LEN - gt_data.shape[1]
-                gt_data = np.pad(gt_data, ((0,0), (0, pad), (0,0)), mode='constant')
-
-            # Synth 广播与对齐
+            # Ensure Synth uses (batch, freq, time) with freq=32
             if synth_data.ndim == 2:
-                synth_data = np.expand_dims(synth_data, 1)
-                synth_data = np.repeat(synth_data, TARGET_SEQ_LEN, axis=1)
-            elif synth_data.ndim == 3:
-                if synth_data.shape[1] > TARGET_SEQ_LEN:
-                    synth_data = synth_data[:, :TARGET_SEQ_LEN, :]
+                if synth_data.shape[0] == input_seq_len:
+                    synth_data = np.expand_dims(synth_data, axis=0)
+                elif synth_data.shape[1] == input_seq_len:
+                    synth_data = np.expand_dims(synth_data.T, axis=0)
                 else:
-                    pad = TARGET_SEQ_LEN - synth_data.shape[1]
-                    synth_data = np.pad(synth_data, ((0,0), (0, pad), (0,0)), mode='constant')
-            
-            # 特征对齐 (250)
-            if gt_data.shape[2] > target_features: gt_data = gt_data[:, :, :target_features]
-            else: gt_data = np.pad(gt_data, ((0,0),(0,0),(0, target_features-gt_data.shape[2])), mode='constant')
+                    continue
+            elif synth_data.ndim == 3:
+                if synth_data.shape[1] == input_seq_len:
+                    pass
+                elif synth_data.shape[2] == input_seq_len:
+                    synth_data = np.transpose(synth_data, (0, 2, 1))
+                else:
+                    continue
+            else:
+                continue
 
-            if synth_data.shape[2] > target_features: synth_data = synth_data[:, :, :target_features]
-            else: synth_data = np.pad(synth_data, ((0,0),(0,0),(0, target_features-synth_data.shape[2])), mode='constant')
+            # Batch size alignment
+            min_batch = min(synth_data.shape[0], gt_data.shape[0])
+            synth_data = synth_data[:min_batch]
+            gt_data = gt_data[:min_batch]
+            
+            # GT time alignment to target length (298)
+            # Time alignment with interpolation (avoid zero-padding that destroys dynamics)
+            gt_data = resample_time_axis(gt_data, gt_features)
+            synth_data = resample_time_axis(synth_data, input_features)
 
             all_synth_list.append(synth_data)
             all_gt_list.append(gt_data)
@@ -190,154 +220,336 @@ def load_data_for_subjects(subject_ids, root_dir, target_features):
         return np.array([]), np.array([])
     
     print(f"  > Success! Total sequences loaded: {len(all_gt_list)}")
-    return np.concatenate(all_synth_list, axis=0), np.concatenate(all_gt_list, axis=0)
-
-
-
+    print(f"    Synth shape before transpose: {all_synth_list[0].shape}, GT shape before transpose: {all_gt_list[0].shape}")
+    
+    synth_concat = np.concatenate(all_synth_list, axis=0)  # (N, 32, 250)
+    gt_concat = np.concatenate(all_gt_list, axis=0)  # (N, 64, 298)
+    
+    # Transpose from (batch, freq, time) to (batch, time, freq)
+    # (N, 32, 250) → (N, 250, 32)
+    # (N, 64, 298) → (N, 298, 64)
+    synth_concat = np.transpose(synth_concat, (0, 2, 1))
+    gt_concat = np.transpose(gt_concat, (0, 2, 1))
+    
+    print(f"    Synth shape after transpose: {synth_concat.shape}, GT shape after transpose: {gt_concat.shape}")
+    return synth_concat, gt_concat
 
 
 # ==========================================
-# LOSO 配置
+# LOSO Configuration
 # ==========================================
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-ROOT_DIR = "/ExtraLargeDrive/tianyi/RT-Pose/"
-TARGET_FEATURES = 250
+print(f"Device: {device}")
+
+ALL_SUBJECTS = [1, 2, 3, 4, 5, 7, 9]
+RUN_SUBJECTS = [1, 2, 3, 4, 5, 7, 9]
 BATCH_SIZE = 32
-NUM_EPOCHS = 5500  # 每个 Fold 训练多少轮 (根据需要调整)
+LEARNING_RATE = 5e-5
+NUM_EPOCHS = 5500
+PATIENCE = 30
+VAL_INTERVAL = 10
+GRAD_CLIP_NORM = 1.0
+TEMP_LOSS_WEIGHT = 1.6
+STD_RATIO_WEIGHT = 1.2
+STD_RATIO_TARGET = 1.0
+MIN_EPOCHS_BEFORE_STOP = 800
+MIN_RATIO_FOR_STOP = 0.70
+LR_SCHED_FACTOR = 0.7
+LR_SCHED_PATIENCE = 60
+MIN_LR = 1e-5
+RATIO_LR_GATE = 0.50
+TEMP_WEIGHT_MIN = 1.0
+TEMP_WEIGHT_MAX = 3.0
+TEMP_WEIGHT_UP_FACTOR = 1.15
+TEMP_WEIGHT_DOWN_FACTOR = 0.95
+RATIO_DROP_TOL = 0.12
+RATIO_DROP_PATIENCE = 8
 
-# 定义所有可用的受试者 ID
-ALL_SUBJECTS = ['1', '2', '3', '4', '5', '6', '7'] 
+print(f"LOSO training with {len(RUN_SUBJECTS)} folds")
+print(f"Device: {device}, Batch size: {BATCH_SIZE}")
+print(
+    f"Learning rate: {LEARNING_RATE}, Epochs: {NUM_EPOCHS}, Grad clip: {GRAD_CLIP_NORM}, "
+    f"Temp loss weight: {TEMP_LOSS_WEIGHT}, Std ratio weight: {STD_RATIO_WEIGHT}"
+)
+print(
+    f"Early-stop gate: min_epoch={MIN_EPOCHS_BEFORE_STOP}, min_time_std_ratio={MIN_RATIO_FOR_STOP}"
+)
+print(
+    f"Scheduler: factor={LR_SCHED_FACTOR}, patience={LR_SCHED_PATIENCE}, min_lr={MIN_LR}"
+)
+print(
+    f"Adaptive temp weight: [{TEMP_WEIGHT_MIN}, {TEMP_WEIGHT_MAX}], "
+    f"up={TEMP_WEIGHT_UP_FACTOR}, down={TEMP_WEIGHT_DOWN_FACTOR}, lr_gate_ratio={RATIO_LR_GATE}"
+)
+print(
+    f"Ratio-collapse guard: drop_tol={RATIO_DROP_TOL}, drop_patience={RATIO_DROP_PATIENCE}"
+)
 
-# 用于存储每一折的结果
-loso_results = {
-    'subject_id': [],
-    'best_val_loss': [],
-    'train_loss_history': [],
-    'val_loss_history': []
-}
-
-print(f"=== Starting LOSO Cross-Validation on {len(ALL_SUBJECTS)} subjects ===")
-
-# ==========================================
-# LOSO 主循环
-# ==========================================
-for fold_idx, val_sub_id in enumerate(ALL_SUBJECTS):
+for fold_idx, val_sub_id in enumerate(RUN_SUBJECTS):
     print(f"\n" + "="*40)
-    print(f"  FOLD {fold_idx+1}/{len(ALL_SUBJECTS)}: Leave Subject {val_sub_id} Out")
+    print(f"  FOLD {fold_idx+1}/{len(RUN_SUBJECTS)}: Leave Subject {val_sub_id} Out")
     print(f"  Validation Subject: {val_sub_id}")
     
-    # --- 1. 动态划分数据集 ---
-    # 列表推导式：除了当前的 val_sub_id，其他都作为训练集
+    # --- 1. Dynamic data split ---
     train_subs = [s for s in ALL_SUBJECTS if s != val_sub_id]
     val_subs = [val_sub_id]
     
     print(f"  Training Subjects: {train_subs}")
+    print(f"  Validation Subjects: {val_subs}")
     
-    # --- 2. 加载数据 ---
-    # 注意：为了节省内存，建议在循环内加载，或者先加载所有数据再索引切片(如果你内存够大)
-    # 这里沿用你现有的函数，每次循环重新加载
-    train_synth, train_gt = load_data_for_subjects(train_subs, ROOT_DIR, TARGET_FEATURES)
-    val_synth, val_gt = load_data_for_subjects(val_subs, ROOT_DIR, TARGET_FEATURES)
+    # --- 2. Load data ---
+    train_synth, train_gt = load_data_for_subjects(
+        train_subs, ROOT_DIR, INPUT_SEQ_LEN, INPUT_FEATURES, GT_SEQ_LEN, GT_FEATURES
+    )
+    val_synth, val_gt = load_data_for_subjects(
+        val_subs, ROOT_DIR, INPUT_SEQ_LEN, INPUT_FEATURES, GT_SEQ_LEN, GT_FEATURES
+    )
     
-    # 检查数据是否为空
     if len(train_synth) == 0 or len(val_synth) == 0:
         print(f"  [Error] Data missing for fold {fold_idx+1}. Skipping...")
         continue
 
-    # 创建 DataLoader
-    train_dataset = RadarDataset(train_synth, train_gt)
-    val_dataset = RadarDataset(val_synth, val_gt)
+    # --- Data normalization using TRAINING SET statistics ---
+    train_synth_mean = train_synth.mean()
+    train_synth_std = train_synth.std() + 1e-6
+    train_gt_mean = train_gt.mean()
+    train_gt_std = train_gt.std() + 1e-6
+    
+    # Normalize data
+    train_synth_norm = (train_synth - train_synth_mean) / train_synth_std
+    train_gt_norm = (train_gt - train_gt_mean) / train_gt_std
+    val_synth_norm = (val_synth - train_synth_mean) / train_synth_std  # Use train stats
+    val_gt_norm = (val_gt - train_gt_mean) / train_gt_std
+
+    print(f"  >> Data Normalization:")
+    print(f"     Train Synth: mean={train_synth_mean:.4f}, std={train_synth_std:.4f}")
+    print(f"     Train GT: mean={train_gt_mean:.4f}, std={train_gt_std:.4f}")
+    print(f"     Val Synth (normalized): mean={val_synth_norm.mean():.4f}, std={val_synth_norm.std():.4f}")
+    
+    # Save normalization parameters for prediction
+    norm_params = {
+        'train_synth_mean': train_synth_mean,
+        'train_synth_std': train_synth_std,
+        'train_gt_mean': train_gt_mean,
+        'train_gt_std': train_gt_std
+    }
+    norm_params_file = f"normalization_params_subject_{val_sub_id}.npy"
+    np.save(norm_params_file, norm_params)
+    print(f"  >> Saved normalization params to {norm_params_file}")
+    
+    # Create DataLoader
+    train_dataset = RadarDataset(train_synth_norm, train_gt_norm)
+    val_dataset = RadarDataset(val_synth_norm, val_gt_norm)
     
     train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False)
     
-    # --- 3. 初始化全新的模型 (关键！) ---
-    # 必须在每一折开始时重新初始化模型，否则上一个人的训练结果会泄露给这一个人
-    model = TransformerAutoencoder().to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
-    criterion = nn.SmoothL1Loss()
-    # 如果每个 fold 训练轮数不多，可以不一定要 scheduler，或者重置 scheduler
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=NUM_EPOCHS)
-
-    # 记录当前 Fold 的 Loss
-    fold_train_losses = []
-    fold_val_losses = []
-    best_val_loss_this_fold = float('inf')
+    print(f"  >> DataLoader created: train={len(train_loader)} batches, val={len(val_loader)} batches")
     
-    # --- 4. 训练循环 (针对当前 Fold) ---
+    # --- 3. Initialize model ---
+    # After transpose: data is (batch, time, freq)
+    # Synth: (batch, 250, 32) - input_dim should be 32 (freq), seq_len implicitly 250
+    # GT: (batch, 298, 64) - output_dim should be 64 (freq), output_seq_len should be 298
+    model = TransformerAutoencoder(
+        input_dim=INPUT_SEQ_LEN,      # 32 (synth freq bins)
+        output_dim=GT_SEQ_LEN,         # 64 (GT freq bins)
+        output_seq_len=GT_FEATURES,    # 298 (GT time frames)
+        d_model=256,
+        nhead=8,
+        num_layers=6,
+        dim_feedforward=512
+    ).to(device)
+    
+    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+    criterion = nn.MSELoss()
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode='min',
+        factor=LR_SCHED_FACTOR,
+        patience=LR_SCHED_PATIENCE,
+        min_lr=MIN_LR
+    )
+    
+    # --- 4. Training loop ---
+    best_val_loss = float('inf')
+    best_dynamic_score = float('inf')
+    best_dynamic_epoch = -1
+    best_dynamic_ratio = 0.0
+    best_ratio_epoch = -1
+    best_ratio_seen = 0.0
+    ratio_drop_counter = 0
+    patience_counter = 0
+    temp_loss_weight_current = TEMP_LOSS_WEIGHT
+    train_losses = []
+    val_losses = []
+    
+    print(f"  >> Starting training...")
     for epoch in range(NUM_EPOCHS):
         # Train
         model.train()
-        running_train_loss = 0.0
+        train_loss = 0.0
+        train_mse_loss = 0.0
+        train_temp_loss = 0.0
         for coarse, fine in train_loader:
-            coarse, fine = coarse.to(device), fine.to(device)
+            coarse = coarse.to(device)
+            fine = fine.to(device)
+            
             optimizer.zero_grad()
             output = model(coarse)
-            loss = criterion(output, fine)
+            mse_loss = criterion(output, fine)
+            pred_dt = output[:, 1:, :] - output[:, :-1, :]
+            gt_dt = fine[:, 1:, :] - fine[:, :-1, :]
+            temp_loss = criterion(pred_dt, gt_dt)
+            loss = mse_loss + temp_loss_weight_current * temp_loss
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP_NORM)
             optimizer.step()
-            running_train_loss += loss.item()
+            
+            train_loss += loss.item()
+            train_mse_loss += mse_loss.item()
+            train_temp_loss += temp_loss.item()
         
-        avg_train_loss = running_train_loss / len(train_loader)
-        scheduler.step()
+        train_loss /= len(train_loader)
+        train_mse_loss /= len(train_loader)
+        train_temp_loss /= len(train_loader)
+        train_losses.append(train_loss)
         
-        # Val
-        model.eval()
-        running_val_loss = 0.0
-        with torch.no_grad():
-            for coarse, fine in val_loader:
-                coarse, fine = coarse.to(device), fine.to(device)
-                output = model(coarse)
-                loss = criterion(output, fine)
-                running_val_loss += loss.item()
-        
-        avg_val_loss = running_val_loss / len(val_loader)
-        
-        # 记录
-        fold_train_losses.append(avg_train_loss)
-        fold_val_losses.append(avg_val_loss)
-        
-        # 保存该 Fold 的最佳模型
-        if avg_val_loss < best_val_loss_this_fold:
-            best_val_loss_this_fold = avg_val_loss
-            # 保存名字要区分 fold，例如: loso_model_leave_1.pth
-            torch.save(model.state_dict(), f"loso_best_model_leave_{val_sub_id}_CORRECT.pth")
-        
-        if (epoch + 1) % 10 == 0:
-            print(f"    Epoch {epoch+1}/{NUM_EPOCHS} | Train: {avg_train_loss:.4f} | Val: {avg_val_loss:.4f}")
+        # Validation
+        if (epoch + 1) % VAL_INTERVAL == 0:
+            model.eval()
+            val_loss = 0.0
+            val_mse_loss = 0.0
+            val_temp_loss = 0.0
+            val_out_std_time = 0.0
+            val_out_std_freq = 0.0
+            val_gt_std_time = 0.0
+            val_gt_std_freq = 0.0
+            val_batch_count = 0
+            with torch.no_grad():
+                for coarse, fine in val_loader:
+                    coarse = coarse.to(device)
+                    fine = fine.to(device)
+                    
+                    output = model(coarse)
+                    mse_loss = criterion(output, fine)
+                    pred_dt = output[:, 1:, :] - output[:, :-1, :]
+                    gt_dt = fine[:, 1:, :] - fine[:, :-1, :]
+                    temp_loss = criterion(pred_dt, gt_dt)
+                    loss = mse_loss + temp_loss_weight_current * temp_loss
+                    val_loss += loss.item()
+                    val_mse_loss += mse_loss.item()
+                    val_temp_loss += temp_loss.item()
 
-    # --- 5. Fold 结束总结 ---
-    print(f"  > Fold {fold_idx+1} Finished. Best Val Loss: {best_val_loss_this_fold:.4f}")
+                    # output/fine shape: (batch, time, freq)
+                    val_out_std_time += float(output.std(dim=1).mean().item())
+                    val_out_std_freq += float(output.std(dim=2).mean().item())
+                    val_gt_std_time += float(fine.std(dim=1).mean().item())
+                    val_gt_std_freq += float(fine.std(dim=2).mean().item())
+                    val_batch_count += 1
+            
+            val_loss /= len(val_loader)
+            val_mse_loss /= len(val_loader)
+            val_temp_loss /= len(val_loader)
+            val_losses.append(val_loss)
+
+            if val_batch_count > 0:
+                val_out_std_time /= val_batch_count
+                val_out_std_freq /= val_batch_count
+                val_gt_std_time /= val_batch_count
+                val_gt_std_freq /= val_batch_count
+            
+            if (epoch + 1) % 100 == 0:
+                current_lr = optimizer.param_groups[0]['lr']
+                std_ratio_time = val_out_std_time / (val_gt_std_time + 1e-8)
+                print(
+                    f"    Epoch {epoch+1}/{NUM_EPOCHS}: "
+                    f"train_loss={train_loss:.6f} (mse={train_mse_loss:.6f}, temp={train_temp_loss:.6f}), "
+                    f"val_loss={val_loss:.6f} (mse={val_mse_loss:.6f}, temp={val_temp_loss:.6f}), lr={current_lr:.2e}, "
+                    f"out_std_time={val_out_std_time:.4f}, out_std_freq={val_out_std_freq:.4f}, "
+                    f"gt_std_time={val_gt_std_time:.4f}, gt_std_freq={val_gt_std_freq:.4f}, "
+                    f"time_std_ratio={std_ratio_time:.3f}, best_ratio={best_ratio_seen:.3f}, "
+                    f"temp_w={temp_loss_weight_current:.3f}"
+                )
+
+            std_ratio_time = val_out_std_time / (val_gt_std_time + 1e-8)
+            dynamic_score = val_loss + STD_RATIO_WEIGHT * abs(STD_RATIO_TARGET - std_ratio_time)
+
+            # Fold-adaptive temporal constraint: push harder when temporal dynamics collapse.
+            if std_ratio_time < 0.45:
+                temp_loss_weight_current = min(TEMP_WEIGHT_MAX, temp_loss_weight_current * TEMP_WEIGHT_UP_FACTOR)
+            elif std_ratio_time > 0.80:
+                temp_loss_weight_current = max(TEMP_WEIGHT_MIN, temp_loss_weight_current * TEMP_WEIGHT_DOWN_FACTOR)
+
+            # Avoid decaying LR too early when temporal dynamics are still poor.
+            if std_ratio_time >= RATIO_LR_GATE:
+                scheduler.step(dynamic_score)
+            
+            # Save model by pure validation loss (legacy)
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                # Save best-by-loss model
+                best_model_path = f"TRANS_EXPAND_leave_{val_sub_id}_DIMENSION_CORRECT.pth"
+                torch.save(model.state_dict(), best_model_path)
+
+            # Save model by dynamic-aware score (recommended for visualization quality)
+            if dynamic_score < best_dynamic_score:
+                best_dynamic_score = dynamic_score
+                best_dynamic_epoch = epoch + 1
+                best_dynamic_ratio = std_ratio_time
+                patience_counter = 0
+                dynamic_model_path = f"TRANS_EXPAND_leave_{val_sub_id}_DYNAMIC_BEST.pth"
+                torch.save(model.state_dict(), dynamic_model_path)
+            else:
+                patience_counter += 1
+
+            # If temporal dynamics still improve, keep training and save dedicated ratio-best checkpoint.
+            if std_ratio_time > best_ratio_seen + 1e-4:
+                best_ratio_seen = std_ratio_time
+                best_ratio_epoch = epoch + 1
+                patience_counter = 0
+                ratio_drop_counter = 0
+                ratio_model_path = f"TRANS_EXPAND_leave_{val_sub_id}_RATIO_BEST.pth"
+                torch.save(model.state_dict(), ratio_model_path)
+            elif best_ratio_seen >= MIN_RATIO_FOR_STOP and std_ratio_time < (best_ratio_seen - RATIO_DROP_TOL):
+                ratio_drop_counter += 1
+            else:
+                ratio_drop_counter = max(0, ratio_drop_counter - 1)
+
+            # Guard early stopping until model reaches sufficient dynamic behavior.
+            can_early_stop = (epoch + 1) >= MIN_EPOCHS_BEFORE_STOP and best_ratio_seen >= MIN_RATIO_FOR_STOP
+            if can_early_stop and patience_counter >= PATIENCE:
+                print(f"    Early stopping at epoch {epoch+1}")
+                break
+
+            # Stop when model has clearly collapsed from its best temporal dynamics.
+            if best_ratio_seen >= MIN_RATIO_FOR_STOP and ratio_drop_counter >= RATIO_DROP_PATIENCE:
+                print(
+                    f"    Ratio collapse stop at epoch {epoch+1}: "
+                    f"current_ratio={std_ratio_time:.3f}, best_ratio={best_ratio_seen:.3f}"
+                )
+                break
     
-    # 存储结果以便最后画图
-    loso_results['subject_id'].append(val_sub_id)
-    loso_results['best_val_loss'].append(best_val_loss_this_fold)
-    loso_results['train_loss_history'].append(fold_train_losses)
-    loso_results['val_loss_history'].append(fold_val_losses)
-    
-    # 绘制该 Fold 的 Loss 曲线 (可选)
-    plt.figure()
-    plt.plot(fold_train_losses, label='Train')
-    plt.plot(fold_val_losses, label='Val')
-    plt.title(f"LOSO Fold: Test on Subject {val_sub_id}")
+    # --- 5. Plot training curves ---
+    plt.figure(figsize=(10, 6))
+    plt.plot(train_losses, label='Train Loss', marker='o', markersize=2)
+    # Align validation losses to the validation intervals
+    val_epochs = [(i+1) * VAL_INTERVAL for i in range(len(val_losses))]
+    plt.plot(val_epochs, val_losses, label='Val Loss', marker='s', markersize=2)
+    plt.xlabel('Epoch')
+    plt.ylabel('Loss')
+    plt.title(f'Fold {fold_idx+1}: Leave Subject {val_sub_id} Out')
     plt.legend()
-    plt.savefig(f"loso_loss_curve_sub_{val_sub_id}_correct_validation_setting.png")
+    plt.grid()
+    loss_plot_path = f"training_loss_fold_{val_sub_id}.png"
+    plt.savefig(loss_plot_path)
     plt.close()
+    print(f"  >> Saved training curve to {loss_plot_path}")
+    
+    print(
+        f"  >> FOLD {fold_idx+1} Complete! Best val loss: {best_val_loss:.6f}, "
+        f"Best dynamic score: {best_dynamic_score:.6f} (epoch={best_dynamic_epoch}, ratio={best_dynamic_ratio:.3f}), "
+        f"Best ratio: {best_ratio_seen:.3f} (epoch={best_ratio_epoch})"
+    )
 
-# ==========================================
-# LOSO 最终报告
-# ==========================================
 print("\n" + "="*40)
-print("LOSO SUMMARY REPORT")
-print("="*40)
-
-avg_loss = np.mean(loso_results['best_val_loss'])
-std_loss = np.std(loso_results['best_val_loss'])
-
-print(f"Average Val Loss across {len(ALL_SUBJECTS)} subjects: {avg_loss:.4f} ± {std_loss:.4f}")
-
-for s_id, loss in zip(loso_results['subject_id'], loso_results['best_val_loss']):
-    print(f"  Subject {s_id}: {loss:.4f}")
-
-# 可以保存一个总的 numpy 字典，方便后续分析
-np.save("loso_final_results.npy", loso_results)
+print("LOSO training completed!")
