@@ -90,7 +90,7 @@ for root, dirs, files in os.walk(input_folder):
         file_lower = file.lower()
         is_npy = file_lower.endswith('.npy')
         is_recon = is_npy and (
-            file_lower.startswith('new_normalized_transformer_correct_dimension_val4_s10_236')
+            file_lower.startswith('new_normalized_transformer_correct_dimension_val1_s10_236')
             #or file_lower.startswith('reconstructed')
             #or file_lower.startswith('recon')
         )
@@ -111,10 +111,11 @@ with alive_bar(len(candidates), title="Processing Doppler Files") as bar:
         prefix = build_visualisation_name(data_path, file_stem)
 
         if is_recon:
-            output_path = os.path.join(directory_path, f"vis_reconstructed_val4_236_Transformer.png")
-            vis_path = os.path.join(visualisationFolder, f"vis_reconstructed_val4_236_Transformer.png")
+            output_path = os.path.join(directory_path, f"vis_reconstructed_val1_236_Transformer.png")
+            vis_path = os.path.join(visualisationFolder, f"vis_reconstructed_val1_236_Transformer.png")
             plot_data("Doppler Intensity Map (Fine)", data, output_path, vis_path)
             print(f"Processed reconstructed file: {data_path}")
+            print(f"  Output saved to: {output_path} and {vis_path}")
         else:
             output_path = os.path.join(directory_path, f"vis_coarse_{file_stem}.png")
             vis_path = os.path.join(visualisationFolder, f"vis_coarse_{prefix}.png")

@@ -1,24 +1,95 @@
+
 import numpy as np
 import os
-import re
 import pandas as pd
 from alive_progress import alive_bar
 import torch
-
-# ==========================================
-# 1. 配置路径与参数
-# ==========================================
-ROOT_DIR = "/ExtraLargeDrive/tianyi/Midas_dkk_sweep/dkk_seq_output/"
-# 指定你要评估哪一个模型的结果文件名
-PRED_FILE_NAME = "TRANSFORMER_RECONSTRUCTION_MIDAS_DKK_SWEEP_7.npy" 
+import torch.nn.functional as F
+import re
 
 
+DEFAULT_ROOT_DIR = "/ExtraLargeDrive/tianyi/RT-Pose/subject30/dkk_seq_output"
+RAW_ROOT_DIR = os.environ.get("EVAL_ROOT_DIR", DEFAULT_ROOT_DIR)
+PRED_FILE_NAME = os.environ.get("EVAL_PRED_FILE_NAME", "MIDAS_DKK_TRANSFORMER_CORRECT_DIMENSION_val3_S10_30_235235.npy")
+GT_FILE_NAME = os.environ.get("EVAL_GT_FILE_NAME", "dkk.npy")
+
+
+def _find_dir_with_tail(search_root, tail_parts, max_depth=7):
+    """Find a directory ending with tail_parts under search_root.""" 
+    if not os.path.isdir(search_root):
+        return None
+
+    target_tail = os.path.join(*tail_parts)
+    root_depth = search_root.rstrip(os.sep).count(os.sep)
+
+    for root, dirs, _ in os.walk(search_root):
+        cur_depth = root.rstrip(os.sep).count(os.sep) - root_depth
+        if cur_depth > max_depth:
+            dirs[:] = []
+            continue
+
+        for d in dirs:
+            full = os.path.join(root, d)
+            if full.endswith(target_tail):
+                return full
+
+    return None
+
+
+def resolve_eval_root(raw_root):
+    """Resolve ROOT_DIR across common mount differences."""
+    if os.path.isdir(raw_root):
+        return raw_root
+
+    candidates = []
+
+    # Common mount switch: /ExtraLargeDrive/tianyi -> /home/tianyi
+    if raw_root.startswith("/ExtraLargeDrive/tianyi"):
+        candidates.append(raw_root.replace("/ExtraLargeDrive/tianyi", "/home/tianyi", 1))
+
+    # Common local layouts.
+    candidates.extend([
+        "/home/tianyi/RT-Pose/subject30/dkk_seq_output",
+        "/home/tianyi/subject30/dkk_seq_output",
+    ])
+
+    for c in candidates:
+        if os.path.isdir(c):
+            return c
+
+    # Last-resort search: */subject30/dkk_seq_output
+    tail = ["subject30", "dkk_seq_output"]
+    for search_root in ["/home/tianyi", "/ExtraLargeDrive/tianyi"]:
+        found = _find_dir_with_tail(search_root, tail_parts=tail, max_depth=7)
+        if found is not None:
+            return found
+
+    return raw_root
+
+
+ROOT_DIR = resolve_eval_root(RAW_ROOT_DIR)
+
+
+def calculate_cmmd_value(x, y, gamma=None):
+    """
+    x, y: (Batch, Features)
+    """
+    from sklearn.metrics.pairwise import rbf_kernel
+
+    #Here we need to flatten the spatial dimensions to 
+    # treat each frame as a sample for MMD calculation
+    x = x.reshape(x.shape[0], -1)
+    y = y.reshape(y.shape[0], -1)
+    
+    xx = rbf_kernel(x, x, gamma)
+    yy = rbf_kernel(y, y, gamma)
+    xy = rbf_kernel(x, y, gamma)
+    
+    return (np.mean(xx) + np.mean(yy) - 2 * np.mean(xy)) * 1000.0  # scale up for better readability
+    
 
 def get_cosine_similarity(a, b):
-    """
-    Calculate Cosine Similarity between two arrays.
-    Formula: CS = (a · b) / (||a|| * ||b||)
-    """
+    
     a_flat = a.flatten()
     b_flat = b.flatten()
     norm_a = np.linalg.norm(a_flat)
@@ -51,7 +122,7 @@ def torch_calculate_fid(act1, act2):
     diff = mu1 - mu2
     ssdiff = diff.dot(diff).item()
 
-    # 添加更强的正则化，防止奇异矩阵
+    
     eps = 1e-6
     eye = torch.eye(sigma1.size(0), device=sigma1.device, dtype=torch.float64)
     sigma1, sigma2 = sigma1 + eye * eps, sigma2 + eye * eps
@@ -96,204 +167,332 @@ def robust_norm(x, low_pct=0.01, high_pct=0.98, eps=1e-8):
         x_norm = x_norm.squeeze(0)
     return x_norm
 
-def preprocess_gt(gt_data, target_features=250, target_seq_len=32):
-    """保持与训练一致的预处理"""
-    if gt_data.ndim == 4:
-        gt_data = np.sqrt(gt_data[..., 0]**2 + gt_data[..., 1]**2) if gt_data.shape[-1] == 2 else gt_data.squeeze(-1)
-    if gt_data.ndim == 2:
-        gt_data = np.expand_dims(gt_data, axis=1)
-    
-    # 空间/特征维度对齐
-    if gt_data.shape[1] > target_seq_len: gt_data = gt_data[:, :target_seq_len, :]
-    else: gt_data = np.pad(gt_data, ((0,0), (0, target_seq_len-gt_data.shape[1]), (0,0)), mode='constant')
-    
-    if gt_data.shape[2] > target_features: gt_data = gt_data[:, :, :target_features]
-    else: gt_data = np.pad(gt_data, ((0,0), (0, 0), (0, target_features-gt_data.shape[2])), mode='constant')
-    return gt_data
 
+def resize_spatial_np(x, target_hw):
+    """Resize 2D/3D numpy arrays on spatial dims to target (H, W)."""
+    target_h, target_w = target_hw
 
-def align_pred_gt_shapes(y_pred, y_true):
-    """
-    将 Pred/GT 对齐到完全相同形状，避免 NumPy 广播导致的隐式错误。
-    返回: (pred_aligned, gt_aligned, frames)
-    """
-    if y_pred.ndim == 3 and y_true.ndim == 3:
-        length = min(y_pred.shape[0], y_true.shape[0])
-        return y_pred[:length], y_true[:length], length
+    if x.ndim == 2:
+        t = torch.from_numpy(x).float().unsqueeze(0).unsqueeze(0)  # [1,1,H,W]
+        out = F.interpolate(t, size=(target_h, target_w), mode='bilinear', align_corners=False)
+        return out.squeeze(0).squeeze(0).numpy()
 
-    if y_pred.ndim == 2 and y_true.ndim == 2:
-        if y_pred.shape != y_true.shape:
-            raise ValueError(f"2D shape mismatch: pred {y_pred.shape} vs gt {y_true.shape}")
-        return y_pred, y_true, 1
+    if x.ndim == 3:
+        t = torch.from_numpy(x).float().unsqueeze(1)  # [N,1,H,W]
+        out = F.interpolate(t, size=(target_h, target_w), mode='bilinear', align_corners=False)
+        return out.squeeze(1).numpy()
 
-    if y_pred.ndim == 2 and y_true.ndim == 3:
-        if y_pred.shape != y_true.shape[1:]:
-            raise ValueError(f"2D/3D shape mismatch: pred {y_pred.shape} vs gt {y_true.shape}")
-        y_true_avg = y_true.mean(axis=0)
-        return y_pred, y_true_avg, 1
+    return x
 
-    if y_pred.ndim == 3 and y_true.ndim == 2:
-        if y_pred.shape[1:] != y_true.shape:
-            raise ValueError(f"3D/2D shape mismatch: pred {y_pred.shape} vs gt {y_true.shape}")
-        y_pred_avg = y_pred.mean(axis=0)
-        return y_pred_avg, y_true, 1
-
-    raise ValueError(f"Unsupported ndim pair: pred {y_pred.ndim}D vs gt {y_true.ndim}D")
-
-
+# ==========================================
+# 核心评估逻辑
+# ==========================================
 def extract_seq_id_from_pred_name(pred_name):
-    """Parse sequence id from names like subject001_235_pred.npy."""
-    m = re.search(r'_(\d+)_pred\.npy$', pred_name)
+    """Try to parse sequence id from names like _SUbjx.npy."""
+    m = re.search(r'_(\d+)_SUbj\d\.npy$', pred_name)
     return m.group(1) if m else None
+
+
+def extract_seq_id_from_text(text):
+    """Extract a likely sequence id from text by using the last number group."""
+    matches = re.findall(r'(\d+)', text)
+    return matches[-1] if matches else None
+
+
+def pick_gt_for_pred(pred_name, gt_files, seq_id=None):
+    """Pick GT file for a prediction using common naming conventions."""
+   
+
+    if seq_id:
+        gt_name = f"{seq_id}.npy"
+        if gt_name in gt_files:
+            return gt_name
+
+        
+
+    if len(gt_files) == 1:
+        return gt_files[0]
+
+    print(f"  [Warning] Multiple GT files found for {pred_name} with seq_id={seq_id}. Cannot disambiguate.")
+
+    return None
+
+
+def _collect_gt_paths(search_dir):
+    """Collect only the configured GT filename from one directory."""
+    if not os.path.isdir(search_dir):
+        return []
+
+    gt_paths = []
+    for f in os.listdir(search_dir):
+        if f.lower() == GT_FILE_NAME.lower():
+            gt_paths.append(os.path.join(search_dir, f))
+
+    return gt_paths
+
+
+def _pick_gt_path_for_pred(pred_name, gt_paths, seq_id=None):
+    """Pick only the configured GT filename from mixed directories."""
+    if not gt_paths:
+        return None
+
+    by_name = {os.path.basename(p).lower(): p for p in gt_paths}
+    return by_name.get(GT_FILE_NAME.lower())
 
 
 def collect_eval_pairs(root_dir, pred_file_name):
     """
     Support both layouts:
-    1) Nested: root/seq_xxx/{pred, gt_seq_*_raw.npy}
-    2) Flat:   root/{*_pred.npy, gt_seq_*_raw.npy}
+    1) Nested: root/seq_xxx/{pred, <sequence_id>.npy}
+    2) Flat:   root/{*_pred.npy, <sequence_id>.npy}
     """
     pairs = []
 
     if not os.path.isdir(root_dir):
+        print(f"[Error] ROOT_DIR does not exist: {root_dir}")
+        print("Hint: set EVAL_ROOT_DIR to a valid folder before running.")
         return pairs
+
+    # Strict mode: evaluate ONLY the exact PRED_FILE_NAME.
+    pred_paths = []
+    direct_pred_path = os.path.join(root_dir, pred_file_name)
+    if os.path.isfile(direct_pred_path):
+        pred_paths.append(direct_pred_path)
 
     sequence_dirs = [
         os.path.join(root_dir, d)
         for d in os.listdir(root_dir)
         if os.path.isdir(os.path.join(root_dir, d))
     ]
+    for seq_path in sequence_dirs:
+        candidate = os.path.join(seq_path, pred_file_name)
+        if os.path.isfile(candidate):
+            pred_paths.append(candidate)
 
-    # Mode A: nested folders
-    if sequence_dirs:
-        for seq_path in sequence_dirs:
-            pred_path = os.path.join(seq_path, pred_file_name)
-            gt_files = [
-                f for f in os.listdir(seq_path)
-                if f.startswith('gt_seq_') and f.endswith('_raw.npy')
-            ]
-            if os.path.exists(pred_path) and gt_files:
-                pairs.append((seq_path, pred_path, os.path.join(seq_path, gt_files[0])))
-        print(f"Found {len(pairs)} valid Pred/GT pairs in nested folders.")
+    # Deduplicate while preserving order.
+    pred_paths = list(dict.fromkeys(pred_paths))
+
+    if not pred_paths:
+        print(f"[Error] PRED_FILE_NAME not found under ROOT_DIR: {pred_file_name}")
+        print(f"Hint: set EVAL_PRED_FILE_NAME to an existing file inside {root_dir} (or its immediate subfolders).")
         return pairs
 
-    # Mode B: flat folder
-    files = os.listdir(root_dir)
-    gt_files = [f for f in files if f.startswith('gt_seq_') and f.endswith('_raw.npy')]
-    print(gt_files)
-    pred_files = [f for f in files if f.endswith('_pred.npy') or f.startswith('RECONSTRUCTION_') or f.startswith('TRANSFORMER_RECONSTRUCTION_')]
+    print(f"Found {len(pred_paths)} matching prediction file(s) for strict name: {pred_file_name}")
 
-    print(f"Found {len(pred_files)} candidate Pred files and {len(gt_files)} GT files in flat folder.")
+    for pred_path in pred_paths:
+        pred_dir = os.path.dirname(pred_path)
+        parent_dir = os.path.dirname(pred_dir)
 
-    # Prefer exact prediction name when provided.
-    if pred_file_name in files:
-        pred_files = [pred_file_name]
+        gt_paths_root = _collect_gt_paths(pred_dir)
+        gt_paths_parent = _collect_gt_paths(parent_dir)
+        gt_paths = gt_paths_root + [p for p in gt_paths_parent if p not in gt_paths_root]
 
-    gt_map = {}
-    for g in gt_files:
-        m = re.search(r'^gt_seq_(\d+)_raw\.npy$', g)
-        if m:
-            gt_map[m.group(1)] = g
+        seq_id = extract_seq_id_from_pred_name(os.path.basename(pred_path))
+        if seq_id is None:
+            seq_id = extract_seq_id_from_text(os.path.basename(pred_dir))
 
-    for p in pred_files:
-        seq_id = extract_seq_id_from_pred_name(p)
-        gt_name = gt_map.get(seq_id) if seq_id else None
+        gt_path = _pick_gt_path_for_pred(os.path.basename(pred_path), gt_paths, seq_id)
+        print(f"  [Pairing] Pred: {os.path.basename(pred_path)}, SeqID: {seq_id}, GT: {os.path.basename(gt_path) if gt_path else None}")
+        if gt_path is None:
+            print(f"  [Warning] Required GT file {GT_FILE_NAME} not found in {pred_dir} or its parent {parent_dir}.")
 
-        # Fallback: one GT file in directory pairs with requested pred.
-        if gt_name is None and len(gt_files) == 1:
-            gt_name = gt_files[0]
-
-        if gt_name is not None:
-            pairs.append((root_dir, os.path.join(root_dir, p), os.path.join(root_dir, gt_name)))
+        if gt_path is not None:
+            pairs.append((pred_dir, pred_path, gt_path))
 
     return pairs
 
-# ==========================================
-# 2. 核心评估逻辑
-# ==========================================
+
 results = []
 eval_pairs = collect_eval_pairs(ROOT_DIR, PRED_FILE_NAME)
 
-print(f"Scanning {len(eval_pairs)} candidate Pred/GT pairs...")
+if ROOT_DIR != RAW_ROOT_DIR:
+    print(f"[Info] Resolved ROOT_DIR from {RAW_ROOT_DIR} to {ROOT_DIR}")
+
+print(f"Scanning {len(eval_pairs)} candidate Pred/GT pairs in ROOT_DIR: {ROOT_DIR}")
+print(f"Looking for: {PRED_FILE_NAME}\n")
 
 with alive_bar(len(eval_pairs), title="Calculating Metrics") as bar:
     for seq_path, pred_path, gt_path in eval_pairs:
         
         try:
-            # 加载并处理
-            y_pred = np.load(pred_path) # (N, 32, 250)
-            y_true = preprocess_gt(np.load(gt_path))
             
-            # 形状/时间对齐（显式禁止广播）
-            y_pred, y_true, frames = align_pred_gt_shapes(y_pred, y_true)
+            y_pred = np.load(pred_path)  
+            y_true = np.load(gt_path)    
+            eps = 1e-8
             
-            # 归一化到0-1范围（因为pred可能是归一化的）
-            #y_pred_norm = (y_pred - np.min(y_pred)) / (np.max(y_pred) - np.min(y_pred) + 1e-8)
-            #y_true_norm = (y_true - np.min(y_true)) / (np.max(y_true) - np.min(y_true) + 1e-8)
-            
-            y_pred_norm = robust_norm(torch.from_numpy(y_pred)).numpy()
-            y_true_norm = robust_norm(torch.from_numpy(y_true)).numpy()
+            if y_pred.ndim == 2 and y_true.ndim == 3:
+                
+                y_true_avg = np.mean(y_true, axis=0)
+                if y_true_avg.shape != y_pred.shape:
+                    print(f"  [Align] Resize GT avg from {y_true_avg.shape} to {y_pred.shape} at {os.path.basename(pred_path)}")
+                    y_true_avg = resize_spatial_np(y_true_avg, y_pred.shape)
 
-            if y_pred_norm.shape != y_true_norm.shape:
-                raise ValueError(f"Aligned shape mismatch after norm: pred {y_pred_norm.shape} vs gt {y_true_norm.shape}")
+                scale = np.mean(y_true_avg) / (np.mean(y_pred) + eps)
+                y_pred_aligned = y_pred * scale
 
-            # 计算指标 (在归一化空间中)
-            mae = np.mean(np.abs(y_true_norm - y_pred_norm))
-            rmse = np.sqrt(np.mean((y_true_norm - y_pred_norm)**2))
-            standard_deviation = np.std(np.abs(y_true_norm - y_pred_norm))  
+                y_true_avg_t = torch.from_numpy(y_true_avg).float()
+                y_pred_t = torch.from_numpy(y_pred_aligned).float()
+
+                y_true_norm = robust_norm(y_true_avg_t).numpy()
+                y_pred_norm = robust_norm(y_pred_t).numpy()
+
+
+
+                cs = get_cosine_similarity(y_pred_norm, y_true_norm)
+                mae = np.mean(np.abs(y_true_norm - y_pred_norm))
+
+                
+                sd = np.std(np.abs(y_true_norm - y_pred_norm))
+                rmse = np.sqrt(np.mean((y_true_norm - y_pred_norm) ** 2))
+                corr = np.corrcoef(y_true_norm.flatten(), y_pred_norm.flatten())[0, 1]
+                fid = torch_calculate_fid(
+                    robust_norm(y_true_avg_t).reshape(1, -1),
+                    robust_norm(y_pred_t).reshape(1, -1)
+                )
+
+                cmmd = calculate_cmmd_value(
+                    robust_norm(y_true_avg_t).numpy()[np.newaxis, ...],
+                    robust_norm(y_pred_t).numpy()[np.newaxis, ...]
+                )
+                
+                results.append({
+                    'Sequence': os.path.basename(pred_path),
+                    'GT_Frames': y_true.shape[0],
+                    'CS': cs,
+                    'MAE': mae,
+                    'SD': sd,
+                    'RMSE': rmse,
+                    'Corr': corr,
+                    'FID': fid,
+                    'CMMD': cmmd
+                })
+
             
-            cs = get_cosine_similarity(y_true_norm, y_pred_norm)
+            elif y_pred.ndim == 3 and y_true.ndim == 3:
+                length = min(y_pred.shape[0], y_true.shape[0])
+                y_pred_aligned = y_pred[:length]
+                y_true_aligned = y_true[:length]
 
-            if y_true_norm.ndim == 3:
-                fid_real = torch.from_numpy(y_true_norm).float().reshape(frames, -1)
-                fid_pred = torch.from_numpy(y_pred_norm).float().reshape(frames, -1)
+                if y_true_aligned.shape[1:] != y_pred_aligned.shape[1:]:
+                    print(f"  [Align] Resize GT seq from {y_true_aligned.shape[1:]} to {y_pred_aligned.shape[1:]} at {os.path.basename(pred_path)}")
+                    y_true_aligned = resize_spatial_np(y_true_aligned, y_pred_aligned.shape[1:])
+
+                scale = np.mean(y_true_aligned) / (np.mean(y_pred_aligned) + eps)
+                y_pred_aligned = y_pred_aligned * scale
+                
+                
+                cs = get_cosine_similarity(y_pred_aligned, y_true_aligned)
+                
+                mae = np.mean(np.abs(y_true_aligned - y_pred_aligned))
+                
+                sd = np.std(np.abs(y_true_aligned - y_pred_aligned))
+                rmse = np.sqrt(np.mean((y_true_aligned - y_pred_aligned)**2))   
+                corr = np.corrcoef(y_true_aligned.flatten(), y_pred_aligned.flatten())[0, 1]
+                fid = torch_calculate_fid(
+                    robust_norm(torch.from_numpy(y_true_aligned).float()).reshape(length, -1),
+                    robust_norm(torch.from_numpy(y_pred_aligned).float()).reshape(length, -1)
+                )
+                results.append({
+                    'Sequence': os.path.basename(pred_path),
+                    'GT_Frames': y_true.shape[0],
+                    'CS': cs,
+                    'MAE': mae,
+                    'SD': sd,
+                    'RMSE': rmse,
+                    'Corr': corr,
+                    'FID': fid,
+                    'CMMD': calculate_cmmd_value(
+                        robust_norm(torch.from_numpy(y_true_aligned).float()).numpy(),
+                        robust_norm(torch.from_numpy(y_pred_aligned).float()).numpy()
+                    )
+                })
+
+                print(results)
+
+            # 情况 C: 预测结果和 GT 都是 2D (32, 250)
+            elif y_pred.ndim == 2 and y_true.ndim == 2:
+                if y_pred.shape != y_true.shape:
+                    print(f"  [Align] Resize GT from {y_true.shape} to {y_pred.shape} at {os.path.basename(pred_path)}")
+                    y_true = resize_spatial_np(y_true, y_pred.shape)
+
+                scale = np.mean(y_true) / (np.mean(y_pred) + eps)
+                y_pred_aligned = y_pred * scale
+
+                y_true_t = torch.from_numpy(y_true).float()
+                y_pred_t = torch.from_numpy(y_pred_aligned).float()
+
+                y_true_norm = robust_norm(y_true_t).numpy()
+                y_pred_norm = robust_norm(y_pred_t).numpy()
+
+                cs = get_cosine_similarity(y_pred_norm, y_true_norm)
+                mae = np.mean(np.abs(y_true_norm - y_pred_norm))
+
+                sd = np.std(np.abs(y_true_norm - y_pred_norm))
+                rmse = np.sqrt(np.mean((y_true_norm - y_pred_norm) ** 2))
+                corr = np.corrcoef(y_true_norm.flatten(), y_pred_norm.flatten())[0, 1]
+                fid = torch_calculate_fid(
+                    robust_norm(y_true_t).reshape(1, -1),
+                    robust_norm(y_pred_t).reshape(1, -1)
+                )
+
+                results.append({
+                    'Sequence': os.path.basename(pred_path),
+                    'GT_Frames': 1,
+                    'CS': cs,
+                    'MAE': mae,
+                    'SD': sd,
+                    'RMSE': rmse,
+                    'Corr': corr,
+                    'FID': fid,
+                    'CMMD': calculate_cmmd_value(
+                        robust_norm(y_true_t).numpy()[np.newaxis, ...],
+                        robust_norm(y_pred_t).numpy()[np.newaxis, ...]
+                    )
+                })
+
             else:
-                fid_real = torch.from_numpy(y_true_norm).float().reshape(1, -1)
-                fid_pred = torch.from_numpy(y_pred_norm).float().reshape(1, -1)
-
-            fid = torch_calculate_fid(
-                fid_real,
-                fid_pred
-            )
-
-            # 这里的 Correlation 非常关键，代表波形节奏的一致性
-            correlation = np.corrcoef(y_true_norm.flatten(), y_pred_norm.flatten())[0, 1]
-            
-            results.append({
-                'Sequence': os.path.basename(pred_path),
-                'Frames': frames,
-                'MAE': mae,
-                'RMSE': rmse,
-                'SD': standard_deviation,
-                'Corr': correlation,
-                'FID': fid,
-                "CS": cs
-            })
+                print(f"  [Skip] Dimension mismatch at {os.path.basename(pred_path)}")
+                
         except Exception as e:
-            print(f"\n[Error] {os.path.basename(pred_path)}: {e}")
+            print(f"  [Error] {os.path.basename(pred_path)}: {e}")
         
         bar()
 
 # ==========================================
-# 3. 结果汇总
+# 结果汇总与保存
 # ==========================================
 if results:
     df = pd.DataFrame(results)
-    print("\n" + "="*60)
-    print(f"REPORT FOR {PRED_FILE_NAME}")
-    print("="*60)
+    print("\n" + "="*70)
+    print(f" FINAL EVALUATION REPORT: {PRED_FILE_NAME} ")
+    print("="*70)   
     print(df.to_string(index=False))
-    print("-" * 60)
-    print(f"Average MAE:  {df['MAE'].mean():.6f}")
-    print(f"Average RMSE: {df['RMSE'].mean():.6f}")
-    print(f"Average SD:   {df['SD'].mean():.6f}")
-    print(f"Average Corr: {df['Corr'].mean():.6f}")
-    print(f"Average FID:  {df['FID'].mean():.6f}"),
-    print(f"Average CS:   {df['CS'].mean():.6f}")
+    print("-" * 70)
+    print(f"Average Cosine Similarity (CS): {df['CS'].mean():.6f} (Higher Better)")
+    print(f"Average Mean Absolute Error (MAE): {df['MAE'].mean():.6f} (Lower Better)")
+    print(f"Average RMSE:                  {df['RMSE'].mean():.6f}")
+    print(f"Average SD:                    {df['SD'].mean():.6f}")
+    print(f"Average Correlation:           {df['Corr'].mean():.6f}")
+    print(f"Average FID:                   {df['FID'].mean():.6f} (Lower Better)")
+    print(f"Average CMMD:                  {df['CMMD'].mean():.6f} (Lower Better)")
     
-    # 保存结果
+    # 保存结果到 CSV
     output_csv = f"metrics_report_{PRED_FILE_NAME.replace('.npy', '')}.csv"
     df.to_csv(output_csv, index=False)
-    print(f"\nStats saved to {output_csv}")
+    print(f"\nResults saved to: {output_csv}")
 else:
-    print("\n[Failure] No valid Pred/GT pairs found. Please check filenames.")
+    print("\n[Failure] No valid Pred/GT pairs found.")
+    if os.path.isdir(ROOT_DIR):
+        sample_entries = sorted(os.listdir(ROOT_DIR))[:30]
+        print(f"[Hint] Sample entries under ROOT_DIR ({len(sample_entries)} shown):")
+        for e in sample_entries:
+            print(f"  - {e}")
+        parent_dir = os.path.dirname(ROOT_DIR)
+        if os.path.isdir(parent_dir):
+            parent_entries = sorted(os.listdir(parent_dir))[:30]
+            print(f"[Hint] Sample entries under parent dir {parent_dir} ({len(parent_entries)} shown):")
+            for e in parent_entries:
+                print(f"  - {e}")
+    else:
+        print(f"[Hint] ROOT_DIR is still invalid: {ROOT_DIR}")
+        print("[Hint] Please export EVAL_ROOT_DIR to your absolute dkk_seq_output path.")

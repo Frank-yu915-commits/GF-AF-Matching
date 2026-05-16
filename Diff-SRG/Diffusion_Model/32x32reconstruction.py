@@ -7,6 +7,8 @@ import torch as th
 from torch.utils.data import Dataset, DataLoader
 from PIL import Image
 
+from scipy.ndimage import gaussian_filter
+
 # === 引入项目依赖 ===
 from cm import dist_util, logger
 from cm.script_util_cond import (
@@ -60,6 +62,55 @@ def infer_holdout_subject_from_dataset_dir(dataset_dir):
     return f"subject{token}"
 
 
+def _extract_numeric_index(name):
+    """
+    提取文件名中的最后一个数字索引。
+    示例：
+      - xxx_235_synth.npy -> "235"
+      - 235.npy -> "235"
+    """
+    stem = os.path.splitext(os.path.basename(str(name)))[0]
+    nums = re.findall(r"\d+", stem)
+    return nums[-1] if nums else None
+
+
+def _list_npy_files(folder):
+    """仅返回目录下 .npy 文件（忽略其他扩展名）。"""
+    if not os.path.isdir(folder):
+        return []
+    return sorted(glob.glob(os.path.join(folder, "*.npy")))
+
+
+def _find_matching_real_path(real_dir, synth_filename, real_lookup_by_basename, real_lookup_by_index):
+    """
+    为一个 synth 文件寻找对应 real 文件，匹配优先级：
+    1) *_synth.npy -> *_real.npy
+    2) synth -> real 文本替换
+    3) 同名（去后缀后的 stem 一致）
+    4) 数字索引匹配（如 235_* 对应 235.npy）
+    """
+    candidates = []
+    filename = os.path.basename(synth_filename)
+    stem = os.path.splitext(filename)[0]
+
+    candidates.append(filename.replace("_synth.npy", "_real.npy"))
+    candidates.append(filename.replace("synth", "real"))
+    candidates.append(f"{stem}.npy")
+
+    for cand in candidates:
+        p = real_lookup_by_basename.get(cand)
+        if p is not None:
+            return p
+
+    idx = _extract_numeric_index(filename)
+    if idx is not None:
+        matched = real_lookup_by_index.get(idx)
+        if matched:
+            return matched[0]
+
+    return None
+
+
 def compute_fold_stats_from_dataset(data_root, holdout_subject=None):
     """
     统计一个 LoSO fold 训练集的全局 min/max。
@@ -87,14 +138,14 @@ def compute_fold_stats_from_dataset(data_root, holdout_subject=None):
         real_dir = os.path.join(subj_dir, "real")
 
         if os.path.isdir(synth_dir):
-            for npy_path in glob.glob(os.path.join(synth_dir, "*_synth.npy")):
+            for npy_path in _list_npy_files(synth_dir):
                 arr = np.load(npy_path)
                 synth_min = min(synth_min, float(np.min(arr)))
                 synth_max = max(synth_max, float(np.max(arr)))
                 synth_files_count += 1
 
         if os.path.isdir(real_dir):
-            for npy_path in glob.glob(os.path.join(real_dir, "*_real.npy")):
+            for npy_path in _list_npy_files(real_dir):
                 arr = np.load(npy_path)
                 real_min = min(real_min, float(np.min(arr)))
                 real_max = max(real_max, float(np.max(arr)))
@@ -114,6 +165,19 @@ def compute_fold_stats_from_dataset(data_root, holdout_subject=None):
         "synth_files_count": synth_files_count,
         "real_files_count": real_files_count,
     }
+
+def resample_time_axis(data, target_frames=250):
+
+    x_old = np.linspace(0,1,data.shape[1])
+    x_new = np.linspace(0,1,target_frames)
+
+    out = np.zeros((data.shape[0], target_frames))
+
+    for i in range(data.shape[0]):
+        out[i] = np.interp(x_new, x_old, data[i])
+
+    return out
+
 
 # ==========================================
 # 1. 扫描器：匹配 Synth 和 Real 文件（使用 os.walk 遍历所有子目录）
@@ -138,26 +202,34 @@ def scan_parallel_folders(root_dir):
             print(f"[Scanner] 发现有效目录: {subject_name}")
             
             # 扫描 synth 文件夹 (以此为基准)
-            synth_files = glob.glob(os.path.join(synth_dir, "*_synth.npy"))
-            synth_files.sort()
+            synth_files = _list_npy_files(synth_dir)
+
+            real_files = _list_npy_files(real_dir)
+            real_lookup_by_basename = {
+                os.path.basename(p): p for p in real_files
+            }
+            real_lookup_by_index = {}
+            for rp in real_files:
+                idx = _extract_numeric_index(rp)
+                if idx is None:
+                    continue
+                real_lookup_by_index.setdefault(idx, []).append(rp)
             
             print(f"[Scanner]   - 在 {subject_name}/synth 找到 {len(synth_files)} 个文件")
             
             for synth_path in synth_files:
                 filename = os.path.basename(synth_path)
-                real_filename = filename.replace("_synth.npy", "_real.npy")
-                real_path = os.path.join(real_dir, real_filename)
-                
-                # 容错查找
-                if not os.path.exists(real_path):
-                    real_filename_alt = filename.replace("synth", "real")
-                    real_path_alt = os.path.join(real_dir, real_filename_alt)
-                    if os.path.exists(real_path_alt):
-                        real_path = real_path_alt
-                
-                if os.path.exists(real_path):
+                real_path = _find_matching_real_path(
+                    real_dir=real_dir,
+                    synth_filename=filename,
+                    real_lookup_by_basename=real_lookup_by_basename,
+                    real_lookup_by_index=real_lookup_by_index,
+                )
+
+                if real_path is not None:
+                    synth_stem = os.path.splitext(filename)[0]
                     # 使用 subject_name 作为前缀，避免不同目录下的文件重名
-                    file_id = f"{subject_name}_{filename.replace('_synth.npy', '')}"
+                    file_id = f"{subject_name}_{synth_stem}"
                     pairs.append({
                         "real_path": real_path,
                         "synth_path": synth_path,
@@ -165,7 +237,7 @@ def scan_parallel_folders(root_dir):
                         "subject": subject_name
                     })
                 else:
-                    print(f"[Warning]   - 找不到对应的 Real 文件: {real_filename}")
+                    print(f"[Warning]   - 找不到对应的 Real 文件: {filename}")
     
     print(f"[Scanner] 总共找到 {len(pairs)} 组配对文件")
     return pairs
@@ -208,15 +280,28 @@ class PairedDataset(Dataset):
             print(f"Error loading {pair['id']}: {e}")
             return th.zeros((1,32,32)), th.zeros((1,32,32)), "error"
 
-# ==========================================
-# 4. 主流程
-# ==========================================
+
+def pad_to_multiple_hw(tensor, multiple=16):
+    """
+    Pad tensor [N, C, H, W] to make H/W divisible by `multiple`.
+    Returns padded_tensor, original_h, original_w.
+    """
+    if tensor.ndim != 4:
+        raise ValueError(f"Expected 4D tensor [N,C,H,W], got {tensor.shape}")
+    h, w = tensor.shape[-2], tensor.shape[-1]
+    ph = (multiple - h % multiple) % multiple
+    pw = (multiple - w % multiple) % multiple
+    if ph == 0 and pw == 0:
+        return tensor, h, w
+    return th.nn.functional.pad(tensor, (0, pw, 0, ph)), h, w
+
+
 def main():
     args = create_argparser().parse_args()
     args.in_ch = 2   
     args.out_ch = 1  
     
-    # 默认使用手动统计值；若启用 auto_stats_from_fold 则自动覆盖。
+    
     TRAIN_SYNTH_MIN = args.train_synth_min
     TRAIN_SYNTH_MAX = args.train_synth_max
     GLOBAL_MIN_VAL = args.global_min_val
@@ -261,23 +346,126 @@ def main():
     dataset = PairedDataset(pairs)
     dataloader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=0)
     
-    # 加载模型
-    model, diffusion = create_model_and_diffusion(
-        **args_to_dict(args, model_and_diffusion_defaults().keys()),
-        distillation=False,
-    )
+    
     checkpoint = th.load(args.model_path, map_location="cpu")
-    if 'ema' in checkpoint: model.load_state_dict(checkpoint['ema'])
-    elif 'model' in checkpoint: model.load_state_dict(checkpoint['model'])
-    else: model.load_state_dict({k.replace("module.", ""): v for k, v in checkpoint.items()})
+    if "ema" in checkpoint:
+        model_state = checkpoint["ema"]
+    elif "model" in checkpoint:
+        model_state = checkpoint["model"]
+    else:
+        model_state = checkpoint
+    model_state = {k.replace("module.", ""): v for k, v in model_state.items()}
+
+    inferred_in_ch = None
+    inferred_out_ch = None
+
+    if "input_blocks.0.0.weight" in model_state and model_state["input_blocks.0.0.weight"].ndim == 4:
+        inferred_in_ch = int(model_state["input_blocks.0.0.weight"].shape[1])
+    if "out.2.weight" in model_state and model_state["out.2.weight"].ndim == 4:
+        inferred_out_ch = int(model_state["out.2.weight"].shape[0])
+
+    if inferred_in_ch is not None and inferred_in_ch != int(args.in_ch):
+        print(
+            f"[ModelCfg] Override in_ch: {args.in_ch} -> {inferred_in_ch} "
+            f"(inferred from checkpoint input_blocks.0.0.weight)"
+        )
+        args.in_ch = inferred_in_ch
+    if inferred_out_ch is not None and inferred_out_ch != int(args.out_ch):
+        print(
+            f"[ModelCfg] Override out_ch: {args.out_ch} -> {inferred_out_ch} "
+            f"(inferred from checkpoint out.2.weight)"
+        )
+        args.out_ch = inferred_out_ch
+
+    base_cfg = args_to_dict(args, model_and_diffusion_defaults().keys())
+    candidate_overrides = [
+        {},
+        {
+            "num_channels": 64,
+            "channel_mult": "1,2,2,2",
+            "num_res_blocks": 3,
+            "attention_resolutions": "64,32,16",
+            "resblock_updown": True,
+            "num_head_channels": 64,
+            "dropout": 0.1,
+            "image_size": 64,
+        },
+        {
+            "num_channels": 64,
+            "channel_mult": "1,2,2,2",
+            "num_res_blocks": 3,
+            "attention_resolutions": "32,16,8",
+            "resblock_updown": False,
+            "num_head_channels": 64,
+            "dropout": 0.1,
+            "image_size": 64,
+        },
+        {
+            "num_channels": 64,
+            "channel_mult": "1,2,2,2",
+            "num_res_blocks": 3,
+            "attention_resolutions": "32,16,8",
+            "resblock_updown": True,
+            "num_head_channels": 64,
+            "dropout": 0.1,
+            "image_size": 64,
+        },
+        {
+            "num_channels": 128,
+            "channel_mult": "",
+            "num_res_blocks": 2,
+            "attention_resolutions": "8",
+            "resblock_updown": False,
+            "num_head_channels": -1,
+            "dropout": 0.0,
+            "image_size": 64,
+        },
+    ]
+
+    model, diffusion = None, None
+    fit_errors = []
+    for i_try, override in enumerate(candidate_overrides):
+        trial_cfg = dict(base_cfg)
+        trial_cfg.update(override)
+        try:
+            trial_model, trial_diffusion = create_model_and_diffusion(
+                **trial_cfg,
+                distillation=False,
+            )
+            trial_model.load_state_dict(model_state, strict=True)
+            model, diffusion = trial_model, trial_diffusion
+
+            args.num_channels = trial_cfg["num_channels"]
+            args.channel_mult = trial_cfg["channel_mult"]
+            args.num_res_blocks = trial_cfg["num_res_blocks"]
+            args.attention_resolutions = trial_cfg["attention_resolutions"]
+            args.resblock_updown = trial_cfg["resblock_updown"]
+            args.num_head_channels = trial_cfg["num_head_channels"]
+            args.dropout = trial_cfg["dropout"]
+            args.image_size = trial_cfg["image_size"]
+
+            print(f"[ModelCfg] Matched checkpoint with candidate #{i_try}: {override if override else 'current args'}")
+            break
+        except RuntimeError as e:
+            fit_errors.append(f"candidate#{i_try} failed: {str(e).splitlines()[0]}")
+
+    if model is None:
+        raise RuntimeError(
+            "Cannot match checkpoint architecture with current/candidate configs. "
+            + " | ".join(fit_errors[:4])
+        )
     
     model.to(dist_util.dev())
+    if args.use_fp16:
+        model.convert_to_fp16()
     model.eval()
 
-    generator = get_generator(args.generator, args.num_samples, args.seed)
+    generator = get_generator(args.generator, args.num_samples, args.seed)  
     if not os.path.exists(args.output_dir): os.makedirs(args.output_dir)
     
     mae_list = []
+
+    all_pred_patches = []
     logger.log("Start Sampling...")
     
     for i, (synth, real, ids) in enumerate(dataloader):
@@ -293,40 +481,34 @@ def main():
         n_frames = min(cond_batch.shape[0], real_batch.shape[0])
         cond_batch = cond_batch[:n_frames]
         real_batch = real_batch[:n_frames]
+
+        # 空间尺寸对齐（若 synth/real 宽高不完全一致，先裁到共同最小尺寸）
+        min_h = min(cond_batch.shape[-2], real_batch.shape[-2])
+        min_w = min(cond_batch.shape[-1], real_batch.shape[-1])
+        cond_batch = cond_batch[..., :min_h, :min_w]
+        real_batch = real_batch[..., :min_h, :min_w]
         
-        # -------------------------------------------------------
-        # 🔧 修正 1: 输入归一化 (Input Normalization)
-        # Synth: 归一化到 [-1, 1]
-        # Real: 也需要归一化以便后续对比
-        # -------------------------------------------------------
+       
         scale_c = TRAIN_SYNTH_MAX - TRAIN_SYNTH_MIN
         cond_input = (cond_batch - TRAIN_SYNTH_MIN) / (scale_c + 1e-5) * 2.0 - 1.0
+        cond_input, orig_h, orig_w = pad_to_multiple_hw(cond_input, multiple=16)
         cond_input = cond_input.to(dist_util.dev())
         
-        # Real 也归一化到 [-1, 1] 范围（用于后续计算归一化MAE）
+        
         scale_r = GLOBAL_MAX_VAL - GLOBAL_MIN_VAL
         real_normalized = (real_batch - GLOBAL_MIN_VAL) / (scale_r + 1e-5) * 2.0 - 1.0
+        real_normalized, _, _ = pad_to_multiple_hw(real_normalized, multiple=16)
 
-        # 定义拼接 Wrapper，确保 Condition 被拼接到 Input Channel
-        def model_fn(x, t, y=None, **kwargs):
-            if y is None:
-                y = kwargs.get("y")
-            # x 是当前噪声 (B, 1, 32, 32), y 是条件 (B, 1, 32, 32)
-            # 拼接后变成 (B, 2, 32, 32)
-            return model(th.cat([y, x], dim=1), t, **kwargs)
         
-        # -------------------------------------------------------
-        # 采样过程 (Sampling)
-        # -------------------------------------------------------
         sample = karras_sample(
             diffusion=diffusion,
-            model=model_fn,         # ⚠️ 使用上面定义的 wrapper
+            model=model,
             shape=cond_input.shape, # (B, 1, 32, 32)
-            steps=100,              # ⚠️ 100 步以消除雪花噪点
+            steps=args.steps,
             model_kwargs={"y": cond_input},
             device=dist_util.dev(),
             clip_denoised=False,
-            sampler="euler",        # ⚠️ Euler 采样器更稳定
+            sampler=args.sampler,
             generator=generator,
         )
 
@@ -337,16 +519,21 @@ def main():
         sample_denorm = (sample + 1.0) / 2.0 * scale_r + GLOBAL_MIN_VAL
         real_denorm = (real_normalized + 1.0) / 2.0 * scale_r + GLOBAL_MIN_VAL
 
+        # 裁回原始空间大小（例如 64x298）
+        sample_denorm = sample_denorm[..., :orig_h, :orig_w]
+        real_denorm = real_denorm[..., :orig_h, :orig_w]
+
         # 转 numpy
         pred_np = sample_denorm.cpu().numpy()  
         real_np = real_denorm.cpu().numpy()     # 使用反归一化的real
         real_orig_np = real_batch.cpu().numpy() # 原始real（用于验证）
-        synth_np = cond_batch.cpu().numpy()    
+        synth_np = cond_batch.cpu().numpy()
 
         for j in range(n_frames):
             fid = f"{base_id}_frame_{j}"
             
             p = pred_np[j, 0]
+            all_pred_patches.append(p)
             r = real_np[j, 0]
             r_orig = real_orig_np[j, 0]
             s = synth_np[j, 0]
@@ -379,6 +566,21 @@ def main():
 
     logger.log(f"Inference Done. Avg MAE (normalized): {np.mean(mae_list):.4f}")
 
+    full_spec = np.concatenate(all_pred_patches, axis=1)
+    full_spec = resample_time_axis(full_spec, target_frames=250) # RESAMPLING to 250 frames 
+    full_spec = gaussian_filter(full_spec, sigma=(0.8, 1.2)) # smoothing
+
+    import matplotlib.pyplot as plt
+    plt.figure(figsize=(10, 6))
+    plt.imshow(full_spec, aspect='auto', origin='lower', cmap='viridis')
+    plt.colorbar(label='Intensity')
+    plt.xlabel('Time (frames)')
+    plt.ylabel('Velocity Bin')
+    plt.title('Reconstructed Spectrogram(Diffusion CORRECT_DIMENSION)')
+    plt.savefig(os.path.join(args.output_dir, "full_reconstructed_spectrogram.png"), dpi= 300, bbox_inches='tight')
+
+
+
 def create_argparser():
     defaults = model_and_diffusion_defaults()
     
@@ -389,33 +591,33 @@ def create_argparser():
         batch_size=1, 
         sampler="heun", # 这里保留默认，但在 main 中会覆盖为 euler
         s_churn=0.0, s_tmin=0.0, s_tmax=float("inf"), s_noise=1.0,
-        steps=100,      # 这里的默认值仅供参考，main 中已硬编码
+        steps=100,      
         seed=42,
         
         # === 路径配置 ===
-        model_path="/home/tianyi/phd/Diff-SRG/Radar-Diffusion/diffusion_consistency_radar/train_results/Train_LOSO_Radar_Diffusion_CORRECT_DIMENSION/fold_7/ema_0.9999_005000.pt", 
-        dataset_dir="/home/tianyi/phd/Diff-SRG/Diffusion_Model/Processed_32x32_RollingWindow_RTPOSE_CORRECT_DIMENSION/subject10", 
-        train_dataset_root="/home/tianyi/phd/Diff-SRG/Diffusion_Model/Processed_32x32_RollingWindow_RTPOSE_CORRECT_DIMENSION",
+        model_path="/home/tianyi/phd/Diff-SRG/Radar-Diffusion/diffusion_consistency_radar/train_results/NO_SLICE_ALL/fold_0/ema_0.9999_005000.pt", 
+        dataset_dir="/home/tianyi/phd/Diff-SRG/Diffusion_Model/Midas_DKK_Processed_RAW_64x298_NO_SLICE_ALL/subject10", 
+        train_dataset_root="/home/tianyi/phd/Diff-SRG/Diffusion_Model/Midas_DKK_Processed_RAW_64x298_NO_SLICE_ALL",
         auto_stats_from_fold=True,
         holdout_subject="",
         train_synth_min=0.0,
         train_synth_max=0.8428,
         global_min_val=65.84,
         global_max_val=200.24,
-        output_dir="./INFERENCE_VAL9_DIFFUSION_CORRECT_DIMENSION",
+        output_dir="./Midas_DKK_INFERENCE_VAL1_NO_SLICE",
         
         # === 模型参数 (与训练时保持一致) ===
-        image_size=32,
+        image_size=64,
         num_channels=64,
-        channel_mult="1,2,2,2",       # 32->16->8->4
+        channel_mult="1,2,2,2",
         num_res_blocks=3,
         num_head_channels=64,
-        attention_resolutions="32,16,8", 
-        resblock_updown=True,          
+        attention_resolutions="64,32,16",
+        resblock_updown=True,
         use_scale_shift_norm=True,     
-        dropout=0.1,                   
+        dropout=0.1,
         class_cond=False,              
-        use_fp16=False,                
+        use_fp16=False,
     )
 
     defaults.update(my_config)

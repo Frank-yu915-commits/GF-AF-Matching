@@ -8,8 +8,8 @@ import matplotlib.pyplot as plt
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--input_folder', type=str, default='video_data/dkk')
-    parser.add_argument('--visualisationFolder', type=str, default='visualisations')
+    parser.add_argument('--input_folder', type=str, default='/ExtraLargeDrive/tianyi/RT-Pose/subject30/dkk_seq_output')
+    parser.add_argument('--visualisationFolder', type=str, default='DKK_visualisations')
     parser.add_argument('--realDataFolder', type=str, default=None)
     return parser.parse_args()
 
@@ -27,7 +27,7 @@ def plot_data(name,data,path,visPath):
     #plt.yticks(y_ticks, [f"{label:.1f} m/s" for label in y_labels])  # Set labels
     plt.tight_layout()
     plt.axis('off')
-    #plt.savefig(path)
+    plt.savefig(path)
     plt.savefig(visPath)
     plt.close()
 

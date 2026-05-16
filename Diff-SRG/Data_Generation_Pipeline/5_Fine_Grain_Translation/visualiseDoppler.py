@@ -7,8 +7,8 @@ import numpy as np
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input_folder", type=str, default="/ExtraLargeDrive/tianyi/RT-Pose/subject10/236_seq_output")
-    parser.add_argument("--visualisation_folder", type=str, default="./autoencoder_visualisations")
+    parser.add_argument("--input_folder", type=str, default="/ExtraLargeDrive/tianyi/subject30/dkk_seq_output")
+    parser.add_argument("--visualisation_folder", type=str, default="./DKK_MIDAS_autoencoder_visualisations")
     parser.add_argument("--include_gt", action="store_true")
     parser.add_argument("--gt_root", type=str, default="/ExtraLargeDrive/tianyi/RT-Pose")
     return parser.parse_args()
@@ -74,6 +74,7 @@ def main():
                 file_lower.startswith("reconstructed")
                 or file_lower.startswith("synth")
                 or file_lower.startswith("_synth")
+                or file_lower.startswith("midas")
             ):
                 continue
 

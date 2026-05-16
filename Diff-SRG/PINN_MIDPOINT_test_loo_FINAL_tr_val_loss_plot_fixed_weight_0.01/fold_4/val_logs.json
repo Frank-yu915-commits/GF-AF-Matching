@@ -1,0 +1,122 @@
+[
+    {
+        "iter": 200,
+        "val_loss_subset": 0.25579264760017395
+    },
+    {
+        "iter": 400,
+        "val_loss_subset": 0.23115411400794983
+    },
+    {
+        "iter": 600,
+        "val_loss_subset": 0.2089572697877884
+    },
+    {
+        "iter": 800,
+        "val_loss_subset": 0.18743401765823364
+    },
+    {
+        "iter": 1000,
+        "val_loss_subset": 0.16605210304260254
+    },
+    {
+        "iter": 1200,
+        "val_loss_subset": 0.14507217705249786
+    },
+    {
+        "iter": 1400,
+        "val_loss_subset": 0.12477409094572067
+    },
+    {
+        "iter": 1600,
+        "val_loss_subset": 0.1053679957985878
+    },
+    {
+        "iter": 1800,
+        "val_loss_subset": 0.08727139979600906
+    },
+    {
+        "iter": 2000,
+        "val_loss_subset": 0.07107283920049667
+    },
+    {
+        "iter": 2200,
+        "val_loss_subset": 0.05737292394042015
+    },
+    {
+        "iter": 2400,
+        "val_loss_subset": 0.046781353652477264
+    },
+    {
+        "iter": 2600,
+        "val_loss_subset": 0.03930477797985077
+    },
+    {
+        "iter": 2800,
+        "val_loss_subset": 0.03449191525578499
+    },
+    {
+        "iter": 3000,
+        "val_loss_subset": 0.03180304914712906
+    },
+    {
+        "iter": 3200,
+        "val_loss_subset": 0.030490215867757797
+    },
+    {
+        "iter": 3400,
+        "val_loss_subset": 0.02989305555820465
+    },
+    {
+        "iter": 3600,
+        "val_loss_subset": 0.029817363247275352
+    },
+    {
+        "iter": 3800,
+        "val_loss_subset": 0.030147263780236244
+    },
+    {
+        "iter": 4000,
+        "val_loss_subset": 0.030645933002233505
+    },
+    {
+        "iter": 4200,
+        "val_loss_subset": 0.03116491809487343
+    },
+    {
+        "iter": 4400,
+        "val_loss_subset": 0.03161557391285896
+    },
+    {
+        "iter": 4600,
+        "val_loss_subset": 0.03187372162938118
+    },
+    {
+        "iter": 4800,
+        "val_loss_subset": 0.03188516944646835
+    },
+    {
+        "iter": 5000,
+        "val_loss_subset": 0.0317181758582592
+    },
+    {
+        "iter": 5200,
+        "val_loss_subset": 0.03145745396614075
+    },
+    {
+        "iter": 5400,
+        "val_loss_subset": 0.031159861013293266
+    },
+    {
+        "iter": 5600,
+        "val_loss_subset": 0.030898205935955048
+    },
+    {
+        "iter": 5800,
+        "val_loss_subset": 0.03071225993335247
+    },
+    {
+        "iter": 6000,
+        "val_loss_subset": 0.030602432787418365
+    }
+]

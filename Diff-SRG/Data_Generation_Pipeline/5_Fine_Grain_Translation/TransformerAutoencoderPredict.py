@@ -1,6 +1,7 @@
 import numpy as np
 import os
 import sys
+import re
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -66,8 +67,77 @@ def align_features(arr, target_features=TARGET_FEATURES):
     arr = out
     return arr
 
-input_folder = "/ExtraLargeDrive/tianyi/RT-Pose/subject10/236_seq_output"
-fixed_synth_path = os.path.join(input_folder, "_synthDopplerData_FullHeatmap.npy")
+
+def extract_seq_id_from_folder(folder_path):
+    norm_folder = os.path.normpath(folder_path)
+    names_to_try = [
+        os.path.basename(norm_folder),
+        os.path.basename(os.path.dirname(norm_folder)),
+    ]
+
+    patterns = [
+        r"(\d+)_seq_output$",      # 236_seq_output -> 236
+        r"seq[_-]?(\d+)",          # seq236 / seq_236
+        r"subject(\d+)",           # subject30 -> 30
+        r"(\d+)",                  # generic fallback
+    ]
+
+    for name in names_to_try:
+        for pattern in patterns:
+            match = re.search(pattern, name, flags=re.IGNORECASE)
+            if match:
+                return str(int(match.group(1)))
+
+    return None
+
+
+def resolve_fixed_synth_path(input_folder):
+    """Resolve synth input file with tolerant naming variants."""
+    candidates = [
+        os.path.join(input_folder, "Midas_dkk_sweep_synthDopplerData_FullHeatmap.npy"),
+        os.path.join(input_folder, "Midas_dkk_sweep_synthDopplerData_FullHeatmap"),
+        os.path.join(input_folder, "_synthDopplerData_FullHeatmap.npy"),
+        os.path.join(input_folder, "synthDopplerData_FullHeatmap.npy"),
+    ]
+
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+
+    return candidates[0]
+
+input_folder = "/ExtraLargeDrive/tianyi/subject30/dkk_seq_output"
+fixed_synth_path = resolve_fixed_synth_path(input_folder)
+seq_id = extract_seq_id_from_folder(input_folder)
+subject_dir = os.path.dirname(os.path.normpath(input_folder))
+seq_token = seq_id if seq_id is not None else "unknown"
+
+if seq_id is None:
+    print(f"[Warning] Cannot parse sequence id from folder: {input_folder}")
+    print("[Warning] Will continue with seq token 'unknown'.")
+
+gt_raw_path = os.path.join(subject_dir, f"gt_seq_{seq_id}_raw.npy") if seq_id is not None else None
+gt_npy_path = os.path.join(subject_dir, f"{seq_id}.npy") if seq_id is not None else None
+dkk_gt_path = os.path.join(subject_dir, "dkk.npy")
+
+# Optional: create numeric GT alias so other scripts can read <seq_id>.npy directly.
+if gt_raw_path is not None and os.path.exists(gt_raw_path):
+    if gt_npy_path is not None and not os.path.exists(gt_npy_path):
+        gt_arr = np.load(gt_raw_path, allow_pickle=True)
+        np.save(gt_npy_path, gt_arr)
+        print(f"Created GT alias: {gt_npy_path}")
+    elif gt_npy_path is not None:
+        print(f"GT alias already exists: {gt_npy_path}")
+elif os.path.exists(dkk_gt_path):
+    print(f"Using GT file from parent folder: {dkk_gt_path}")
+    if gt_npy_path is not None and not os.path.exists(gt_npy_path):
+        gt_arr = np.load(dkk_gt_path, allow_pickle=True)
+        np.save(gt_npy_path, gt_arr)
+        print(f"Created numeric GT alias from dkk.npy: {gt_npy_path}")
+else:
+    print(f"[Warning] GT file not found: {gt_raw_path}")
+    print(f"[Warning] GT file not found: {dkk_gt_path}")
+
 print("loading model")
 
 LEAVE_SUBJECT_ID = 9
@@ -81,7 +151,7 @@ elif os.path.exists(dynamic_model_path):
     model_path = dynamic_model_path
 else:
     model_path = legacy_model_path
-norm_params_path = f'/home/tianyi/phd/Diff-SRG/Data_Generation_Pipeline/5_Fine_Grain_Translation/normalization_params_subject_{LEAVE_SUBJECT_ID}.npy'
+norm_params_path = f'/home/tianyi/phd/Diff-SRG/Data_Generation_Pipeline/5_Fine_Grain_Translation/MIDAS_DKK_normalization_params_subject_{LEAVE_SUBJECT_ID}.npy'
 
 if os.path.exists(norm_params_path):
     norm_params = np.load(norm_params_path, allow_pickle=True).item()
@@ -157,7 +227,7 @@ with alive_bar(1, title="Processing videos") as bar:
         # 裁剪负值
         reconstructed = np.clip(reconstructed, 0, None)
 
-    outputPath = os.path.join(directory_path, "NEW_Normalized_TRANSFORMER_CORRECT_DIMENSION_val9_S10_236.npy")
+    outputPath = os.path.join(directory_path, f"MIDAS_DKK_TRANSFORMER_CORRECT_DIMENSION_val{LEAVE_SUBJECT_ID}_S10_{seq_token}_235235.npy")
     np.save(outputPath, reconstructed)
     print(f"Saved output to: {outputPath}")
     bar()

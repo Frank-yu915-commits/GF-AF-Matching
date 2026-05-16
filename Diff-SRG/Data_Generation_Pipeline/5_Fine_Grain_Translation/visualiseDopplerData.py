@@ -8,9 +8,10 @@ import matplotlib.pyplot as plt
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--input_folder', type=str, default='/ExtraLargeDrive/tianyi/RT-Pose/subject10/235_seq_output', help='Path to the folder containing recon and synth files')
-    parser.add_argument('--visualisationFolder', type=str, default='/home/tianyi/phd/VIS_PAPER/Normalized_S8-235_UNET_CORRECTED_DIMENSION', help='Path to the folder where visualizations will be saved')
-    parser.add_argument('--realDataFolder', type=str, default="/ExtraLargeDrive/tianyi/RT-Pose/subject10/235_seq_output", help='Path to the folder containing real data')
+    parser.add_argument('--input_folder', type=str, default='/ExtraLargeDrive/tianyi/subject30/dkk_seq_output', help='Path to the folder containing recon and synth files')
+    parser.add_argument('--visualisationFolder', type=str, default='/home/tianyi/phd/VIS_PAPER/DKK_TRANSFORMER_CORRECTED_DIMENSION', help='Path to the folder where visualizations will be saved')
+    parser.add_argument('--realDataFolder', type=str, default="/ExtraLargeDrive/tianyi/subject30/dkk_seq_output", help='Path to the folder containing real data')
+    parser.add_argument('--verbose_match', action='store_true', help='Print per-file matching diagnostics')
     return parser.parse_args()
 
 
@@ -80,12 +81,21 @@ visualisationFolder = args.visualisationFolder
 realDataFolder = args.realDataFolder
 
 candidates = []
+target_recon_name = 'midas_dkk_transformer_correct_dimension_val1_s10_30_235235.npy'
 for root, dirs, files in os.walk(input_folder):
     for file in files:
         file_lower = file.lower()
-        normalized_name = file_lower.lstrip('_')
-        is_recon = normalized_name.startswith('recon_unet_correct_dimension_subj2') and file_lower.endswith('.npy')
-        is_synth = normalized_name.startswith('synth') and file_lower.endswith('.npy')
+        #normalized_name = file_lower.lstrip('_')
+        is_recon = file_lower == target_recon_name
+        if args.verbose_match:
+            print(f"Checking file: {file}, is_recon: {is_recon}")
+        elif is_recon:
+            print(f"Matched target recon file: {file}")
+        is_synth = (
+            (file_lower.startswith('midas') or file_lower.startswith('_synth'))
+            and file_lower.endswith('.npy')
+            and not is_recon
+        )
         if is_recon or is_synth:
             candidates.append((root, file, is_recon))
 
@@ -100,12 +110,13 @@ with alive_bar(len(candidates), title="Processing Doppler Files") as bar:
         prefix = build_visualisation_name(data_path, os.path.splitext(file)[0])
 
         if is_recon:
-            outputPath = os.path.join(directory_path, "NEW_Normalized_vis_reconstructed_SUB9_UNET_CORRECTED_DIMENSION.png")
-            visualisationPath = os.path.join(visualisationFolder, f"NEW_Normalized_vis_reconstructed_{prefix}_CORRECTED_DIMENSION_SUBJ1.png")
+            outputPath = os.path.join(directory_path, "DKK_TRANSFORMER_RECON_CORRECTED_DIMENSION_FOLD1.png")
+            visualisationPath = os.path.join(visualisationFolder, f"FOLD1_DKK_TRANSFORMER_CORRECTED_DIMENSION_vis_reconstructed_{prefix}_CORRECTED_DIMENSION_SUBJ1.png")
             plot_data("Doppler Intensity Map (Fine)", data, outputPath, visualisationPath)
         else:
-            outputPath = os.path.join(directory_path, "NEW_Normalized_vis_coarse_SUB1_UNET_CORRECTED_DIMENSION.png")
-            visualisationPath = os.path.join(visualisationFolder, f"NEW_Normalized_vis_coarse_{prefix}_CORRECTED_DIMENSION.png")
+            # Why we only use "ALL" here? Because the synth data is always the same. Just vcisualising one of them is enough
+            outputPath = os.path.join(directory_path, "ALL_DKK_TRANSFORMER_CORRECTED_DIMENSION_vis_coarse_SUB1.png")
+            visualisationPath = os.path.join(visualisationFolder, f"ALL_DKK_TRANSFORMER_CORRECTED_DIMENSION_vis_coarse_{prefix}_CORRECTED_DIMENSION.png")
             plot_data("Doppler Intensity Map (Coarse)", data, outputPath, visualisationPath)
 
         bar()
